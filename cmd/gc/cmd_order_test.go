@@ -25,9 +25,11 @@ import (
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/formulatest"
+	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/graphv2"
 	"github.com/gastownhall/gascity/internal/molecule"
 	"github.com/gastownhall/gascity/internal/orders"
+	"github.com/gastownhall/gascity/internal/suspensionstate"
 )
 
 func readFileString(t *testing.T, path string) string {
@@ -1505,6 +1507,140 @@ prefix = "fe"
 	}
 	if !strings.Contains(stdout.String(), "closed 1 stale order-tracking bead") {
 		t.Fatalf("stdout = %q, want one closed tracking bead", stdout.String())
+	}
+}
+
+// setRigSuspendedForTest records an explicit runtime suspend or resume, the
+// way the rig suspend and resume commands do.
+func setRigSuspendedForTest(t *testing.T, cityPath, rigName string, suspended bool) {
+	t.Helper()
+	if err := suspensionstate.SetRigSuspended(fsys.OSFS{}, cityPath, rigName, &suspended); err != nil {
+		t.Fatalf("SetRigSuspended(%s, %v): %v", rigName, suspended, err)
+	}
+}
+
+func TestOrderTrackingSweepTargetsSkipSuspendedRigs(t *testing.T) {
+	boolPtr := func(v bool) *bool { return &v }
+	tests := []struct {
+		name             string
+		suspendedOnStart bool
+		runtime          *bool
+		wantRig          bool
+	}{
+		{name: "active", wantRig: true},
+		{name: "runtime suspend", runtime: boolPtr(true)},
+		{name: "suspended on start", suspendedOnStart: true},
+		{name: "suspended on start, resumed at runtime", suspendedOnStart: true, runtime: boolPtr(false), wantRig: true},
+	}
+	labels := func(targets []orderTrackingSweepTarget) string {
+		names := make([]string, 0, len(targets))
+		for _, target := range targets {
+			names = append(names, target.label)
+		}
+		return strings.Join(names, ", ")
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cityPath := t.TempDir()
+			cfg := &config.City{
+				Workspace: config.Workspace{Name: "test-city"},
+				Rigs: []config.Rig{
+					{Name: "frontend", Path: filepath.Join(cityPath, "frontend"), SuspendedOnStart: tt.suspendedOnStart},
+					{Name: "backend", Path: filepath.Join(cityPath, "backend")},
+				},
+			}
+			if tt.runtime != nil {
+				setRigSuspendedForTest(t, cityPath, "frontend", *tt.runtime)
+			}
+			const all = `city, rig "frontend", rig "backend"`
+			want := `city, rig "backend"`
+			if tt.wantRig {
+				want = all
+			}
+			if got := labels(orderTrackingSweepTargetsForConfig(cityPath, cfg)); got != want {
+				t.Fatalf("sweep targets = %s, want %s", got, want)
+			}
+
+			setRigSuspendedForTest(t, cityPath, "frontend", false)
+			if got := labels(orderTrackingSweepTargetsForConfig(cityPath, cfg)); got != all {
+				t.Fatalf("sweep targets after resume = %s, want %s", got, all)
+			}
+		})
+	}
+}
+
+// A sweep that names an order is operator recovery, so it reaches the order's
+// store even while the rig is suspended; a sweep of everything does not.
+func TestCmdOrderSweepTrackingNamedOrderReachesSuspendedRig(t *testing.T) {
+	t.Setenv("GC_BEADS", "file")
+	t.Setenv("GC_BEADS_SCOPE_ROOT", "")
+
+	cityDir := t.TempDir()
+	rigDir := filepath.Join(cityDir, "frontend")
+	if err := os.MkdirAll(rigDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GC_CITY", cityDir)
+	t.Setenv("GC_CITY_PATH", cityDir)
+	t.Setenv("GC_CITY_ROOT", cityDir)
+	t.Setenv("GC_RIG", "")
+	t.Setenv("GC_RIG_ROOT", "")
+	t.Chdir(cityDir)
+
+	writeFile(t, filepath.Join(cityDir, "city.toml"), `[workspace]
+name = "test-city"
+prefix = "ct"
+
+[[rigs]]
+name = "frontend"
+path = "frontend"
+prefix = "fe"
+`)
+	if err := ensureScopedFileStoreLayout(cityDir); err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{cityDir, rigDir} {
+		if err := ensurePersistedScopeLocalFileStore(dir); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rigStore, err := openStoreAtForCity(rigDir, cityDir)
+	if err != nil {
+		t.Fatalf("openStoreAtForCity(rig): %v", err)
+	}
+	stale, err := rigStore.Create(beads.Bead{
+		Title:     "order:rig-digest:rig:frontend",
+		Labels:    []string{"order-run:rig-digest:rig:frontend", labelOrderTracking},
+		Ephemeral: true,
+	})
+	if err != nil {
+		t.Fatalf("Create(stale): %v", err)
+	}
+	setRigSuspendedForTest(t, cityDir, "frontend", true)
+
+	for _, step := range []struct {
+		name       string
+		orders     []string
+		wantStatus string
+	}{
+		{name: "no order named", wantStatus: "open"},
+		{name: "order named", orders: []string{"rig-digest:rig:frontend"}, wantStatus: "closed"},
+	} {
+		var stdout, stderr bytes.Buffer
+		if code := cmdOrderSweepTrackingWithOptions(time.Nanosecond, false, false, false, false, step.orders, &stdout, &stderr); code != 0 {
+			t.Fatalf("%s: cmdOrderSweepTracking = %d, want 0; stderr: %s", step.name, code, stderr.String())
+		}
+		reopened, err := openStoreAtForCity(rigDir, cityDir)
+		if err != nil {
+			t.Fatalf("%s: openStoreAtForCity(rig reopen): %v", step.name, err)
+		}
+		got, err := reopened.Get(stale.ID)
+		if err != nil {
+			t.Fatalf("%s: Get(stale): %v", step.name, err)
+		}
+		if got.Status != step.wantStatus {
+			t.Fatalf("%s: suspended rig tracking status = %q, want %s", step.name, got.Status, step.wantStatus)
+		}
 	}
 }
 

@@ -2248,6 +2248,48 @@ func TestOrderTrackingSweepWatchdogFallsBackToConfiguredRigStore(t *testing.T) {
 	}
 }
 
+func TestOrderTrackingSweepWatchdogSkipsSuspendedRigUntilResume(t *testing.T) {
+	rigStore := beads.NewMemStore()
+	tracking, err := rigStore.Create(beads.Bead{
+		Title:     "order:rig-digest:rig:frontend",
+		Labels:    []string{"order-run:rig-digest:rig:frontend", labelOrderTracking},
+		Ephemeral: true,
+	})
+	if err != nil {
+		t.Fatalf("Create(tracking): %v", err)
+	}
+	cityPath := t.TempDir()
+	cr := &CityRuntime{
+		cityPath:            cityPath,
+		cityName:            "test-city",
+		cfg:                 &config.City{Workspace: config.Workspace{Name: "test-city"}, Rigs: []config.Rig{{Name: "frontend", Path: filepath.Join(cityPath, "frontend")}}},
+		standaloneCityStore: beads.NewMemStore(),
+		standaloneRigStores: map[string]beads.Store{"frontend": rigStore},
+		stdout:              io.Discard,
+		stderr:              io.Discard,
+		logPrefix:           "gc test",
+	}
+	firstSweep := tracking.CreatedAt.Add(orderTrackingSweepWatchdogStaleAfter + time.Millisecond)
+	for _, step := range []struct {
+		suspended  bool
+		now        time.Time
+		wantStatus string
+	}{
+		{suspended: true, now: firstSweep, wantStatus: "open"},
+		{suspended: false, now: firstSweep.Add(orderTrackingSweepWatchdogInterval), wantStatus: "closed"},
+	} {
+		setRigSuspendedForTest(t, cityPath, "frontend", step.suspended)
+		cr.runOrderTrackingSweepWatchdog(step.now)
+		got, err := rigStore.Get(tracking.ID)
+		if err != nil {
+			t.Fatalf("Get(tracking): %v", err)
+		}
+		if got.Status != step.wantStatus {
+			t.Fatalf("tracking status with rig suspended=%v = %s, want %s", step.suspended, got.Status, step.wantStatus)
+		}
+	}
+}
+
 func TestCityRuntimeDemandSnapshotCachesCustomDemandCommands(t *testing.T) {
 	cases := []struct {
 		name       string

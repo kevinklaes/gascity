@@ -575,7 +575,34 @@ func cachedOrderStoresResolver(cityPath string, cfg *config.City) orderStoresRes
 	}
 }
 
+// orderTrackingSweepTargetsForConfig returns the scopes a periodic
+// order-tracking sweep covers: the city and every rig that is not suspended in
+// effect. Suspension is read on each call, so a suspend or resume applies to
+// the next sweep.
+//
+// Leaving a suspended rig out strands nothing: dispatch creates no tracking
+// beads for it while it is suspended, and the first sweep after it is resumed
+// closes whatever was open. Its bead store may be served on demand, and a
+// periodic sweep would keep it from ever going idle.
 func orderTrackingSweepTargetsForConfig(cityPath string, cfg *config.City) []orderTrackingSweepTarget {
+	targets := allOrderTrackingSweepTargets(cityPath, cfg)
+	if cfg == nil {
+		return targets
+	}
+	suspended := buildEffectiveSuspendedRigNames(cfg, loadSuspensionStateBestEffort(cityPath))
+	active := make([]orderTrackingSweepTarget, 0, len(targets))
+	for _, target := range targets {
+		if target.target.ScopeKind == "rig" && suspended[target.target.RigName] {
+			continue
+		}
+		active = append(active, target)
+	}
+	return active
+}
+
+// allOrderTrackingSweepTargets returns the city and every rig with a path,
+// suspended or not.
+func allOrderTrackingSweepTargets(cityPath string, cfg *config.City) []orderTrackingSweepTarget {
 	targets := []orderTrackingSweepTarget{{
 		target: legacyOrderCityTarget(cityPath, cfg),
 		label:  "city",
@@ -609,16 +636,19 @@ func orderTrackingSweepTargetsForConfig(cityPath string, cfg *config.City) []ord
 // the tracking stores and forgets the wisp store gets a sweep that reports
 // wispClosed: 0 on a split city and exits 0 — the silent no-op this pairing
 // exists to make un-writable.
+//
+// requiredTargets names the scopes of the orders an operator asked for. They
+// are swept even in a suspended rig: naming an order is manual recovery.
 func orderTrackingSweepStoresForConfigTargets(cityPath string, cfg *config.City, requiredTargets map[string][]string) ([]beads.Store, beads.Store, error) {
-	targets := orderTrackingSweepTargetsForConfig(cityPath, cfg)
+	var targets []orderTrackingSweepTarget
 	if len(requiredTargets) > 0 {
-		filtered := targets[:0]
-		for _, target := range targets {
+		for _, target := range allOrderTrackingSweepTargets(cityPath, cfg) {
 			if _, ok := requiredTargets[orderStoreTargetKey(target.target)]; ok {
-				filtered = append(filtered, target)
+				targets = append(targets, target)
 			}
 		}
-		targets = filtered
+	} else {
+		targets = orderTrackingSweepTargetsForConfig(cityPath, cfg)
 	}
 	stores, err := orderTrackingSweepStoresFromTargets(targets, func(sweepTarget orderTrackingSweepTarget) (beads.Store, error) {
 		return openStoreAtForCity(sweepTarget.target.ScopeRoot, cityPath)
