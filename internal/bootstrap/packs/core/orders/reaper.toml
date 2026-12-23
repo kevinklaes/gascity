@@ -2,7 +2,8 @@
 # deterministic gc bd verbs per bead scope (read-only gc bd sql selections, then
 # gc bd close/update/purge/prune/delete) plus count thresholds. No LLM judgment
 # needed — runs inline in the controller. The timeout covers one bd fork per
-# selection and per verb batch across the city and every rig scope.
+# selection and per verb batch across the city and every active rig scope.
+# Suspended rigs are left alone until they are resumed.
 [order]
 description = "Reap stale wisps and purge closed molecules"
 exec = "$PACK_DIR/assets/scripts/reaper.sh"

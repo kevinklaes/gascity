@@ -479,6 +479,8 @@ Delegates to the provider's lifecycle health operation. For exec
 providers (including bd/dolt), the script handles multi-tier checking
 and recovery internally. For the file provider, always succeeds (no-op).
 
+Suspended rigs are not checked until they are resumed.
+
 Also used by the beads-health system order for periodic monitoring.
 
 ```
@@ -3043,6 +3045,9 @@ Closed order-tracking history is deleted after
 always retaining at least the latest 10 closed tracking beads per order.
 The manual command runs to completion; controller startup and watchdog sweeps
 use bounded cleanup to avoid spending an unbounded tick on stale work.
+
+Suspended rigs are skipped until they are resumed, unless an order of that
+rig is named.
 
 Use --include-wisps for operator recovery of abandoned order-run wisp
 subtrees whose open descendants are also older than --stale-after. Pass one

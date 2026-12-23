@@ -286,6 +286,59 @@ func TestReaperVisitsEveryRigScopeAndClosesExpiredNudgesThere(t *testing.T) {
 	}
 }
 
+// suspendedRigListJSON is a rig list with an active rig (api) and a suspended
+// one (web).
+const suspendedRigListJSON = `{"rigs":[{"name":"hq","hq":true,"suspended":false},{"name":"api","hq":false,"suspended":false},{"name":"web","hq":false,"suspended":true}]}`
+
+// requireSuspendedRigLeftAlone asserts that the run visited the active rig
+// (api), never addressed the suspended one (web), and declared no skip for it.
+func (f scopeFixture) requireSuspendedRigLeftAlone(t *testing.T) {
+	t.Helper()
+	gcLog := f.read(t, f.gcLog)
+	if !strings.Contains(gcLog, "--rig api ") {
+		t.Fatalf("the active rig was never visited:\n%s", gcLog)
+	}
+	if strings.Contains(gcLog, "--rig web") {
+		t.Fatalf("the suspended rig was addressed:\n%s", gcLog)
+	}
+	if _, declared := f.outcome(t); declared {
+		t.Fatalf("leaving a suspended rig alone must not declare a skip:\n%s", f.read(t, f.outcomeFile))
+	}
+}
+
+func TestReaperLeavesSuspendedRigAlone(t *testing.T) {
+	f := newScopeFixture(t, "")
+	f.env["FAKE_RIG_LIST_JSON"] = suspendedRigListJSON
+	f.env["FAKE_SCOPE_DBS"] = "city=hq rig:api=apidb rig:web=webdb"
+	f.env["FAKE_UNREACHABLE_SCOPES"] = "rig:web"
+	f.runReaper(t)
+
+	f.requireSuspendedRigLeftAlone(t)
+	if gcLog := f.read(t, f.gcLog); !strings.Contains(gcLog, "scopes:2") {
+		t.Fatalf("reaper should reap the city and the active rig:\n%s", gcLog)
+	}
+}
+
+// A database is reaped when any of its scopes is active. Workflow roots
+// stamped for the suspended rig stay out of the selection until it is resumed.
+func TestReaperStillReapsDatabaseSharedWithSuspendedRig(t *testing.T) {
+	f := newScopeFixture(t, "")
+	f.env["FAKE_RIG_LIST_JSON"] = `{"rigs":[{"name":"web","hq":false,"suspended":true}]}`
+	f.env["FAKE_SCOPE_DBS"] = "city=hq rig:web=hq"
+	f.runReaper(t)
+
+	if gcLog := f.read(t, f.gcLog); !strings.Contains(gcLog, "scopes:1") {
+		t.Fatalf("the shared database should be reaped once:\n%s", gcLog)
+	}
+	doltLog := f.read(t, f.doltLog)
+	if !strings.Contains(doltLog, "gc.root_store_ref") {
+		t.Fatalf("no store-ref selection ran on the shared database:\n%s", doltLog)
+	}
+	if strings.Contains(doltLog, "'rig:web'") {
+		t.Fatalf("a selection names the suspended rig's store ref:\n%s", doltLog)
+	}
+}
+
 func TestReaperReportsUnreachableRigAndStillReapsTheCity(t *testing.T) {
 	f := newScopeFixture(t, "")
 	f.env["FAKE_RIG_LIST_JSON"] = `{"rigs":[{"name":"api","hq":false}]}`
@@ -917,6 +970,17 @@ func TestJsonlExportMovesLegacySnapshotToLegacyDirWithoutDeletingIt(t *testing.T
 	if strings.Contains(f.read(t, f.gcLog), "JSONL spike") {
 		t.Fatalf("switching formats must not trip the spike check:\n%s", f.read(t, f.gcLog))
 	}
+}
+
+func TestJsonlExportLeavesSuspendedRigAlone(t *testing.T) {
+	f := newScopeFixture(t, "")
+	f.env["FAKE_RIG_LIST_JSON"] = suspendedRigListJSON
+	f.env["FAKE_SCOPE_DBS"] = "city=hq rig:api=apidb rig:web=webdb"
+	f.env["FAKE_UNREACHABLE_SCOPES"] = "rig:web"
+	jsonlScopeEnv(t, f, filepath.Join(f.cityDir, "archive"))
+	runScript(t, coreScriptPath("jsonl-export.sh"), f.env)
+
+	f.requireSuspendedRigLeftAlone(t)
 }
 
 func TestJsonlExportDeclaresUnreachableScope(t *testing.T) {

@@ -2,7 +2,7 @@
 # scope_bd.sh — the bead-store front door for the core maintenance orders.
 #
 # Sourced by reaper.sh and jsonl-export.sh. Every bead scope (the city and each
-# rig) is reached only through `gc bd --city <city> [--rig <rig>] <verb>`; bd
+# active rig) is reached only through `gc bd --city <city> [--rig <rig>] <verb>`; bd
 # picks the transport (proxied, direct server, embedded) for that scope. The
 # maintenance scripts therefore carry no Dolt ports, no SQL connections of
 # their own and no topology branches.
@@ -28,8 +28,10 @@ SCOPE_LAST_ERROR=""
 # there, which is not a failure.
 SCOPE_NOT_BD=0
 
-# core_rig_names prints one configured rig name per line (suspended rigs
-# included: their stores still hold data). Prints nothing and returns 1 when
+# core_rig_names prints the name of each configured rig that is not suspended,
+# one per line. A suspended rig is dormant: its store may be served on demand,
+# and a periodic visit would keep it from ever going idle. The next run after
+# the rig is resumed catches up. An empty list is success; returns 1 only when
 # the rig list cannot be read, so the caller can record that the rig scopes
 # were not visited.
 core_rig_names() {
@@ -37,7 +39,7 @@ core_rig_names() {
     if ! raw=$(cd "$CITY_ABS" && gc rig list --json 2>/dev/null); then
         return 1
     fi
-    printf '%s\n' "$raw" | jq -r '.rigs[]? | select((.hq // false) == false) | .name // empty' 2>/dev/null
+    printf '%s\n' "$raw" | jq -r '.rigs[]? | select((.hq // false) == false and .suspended != true) | .name // empty' 2>/dev/null
 }
 
 # scope_select <city|rig> [rig-name] makes a scope current. SCOPE_DB is left

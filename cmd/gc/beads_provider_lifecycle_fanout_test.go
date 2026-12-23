@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -104,5 +105,88 @@ func TestProviderOwnedStartOpStillStopsAtTheFirstFailure(t *testing.T) {
 	}
 	if got, want := strings.Fields(string(data)), beadsDirsFor(city.path); !reflect.DeepEqual(got, want) {
 		t.Fatalf("start fan-out = %#v, want %#v", got, want)
+	}
+}
+
+// visited returns the scopes the provider script ran for since the last call.
+func (c fanoutCity) visited(t *testing.T) []string {
+	t.Helper()
+	data, err := os.ReadFile(c.logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(c.logPath); err != nil {
+		t.Fatal(err)
+	}
+	return strings.Fields(string(data))
+}
+
+// The periodic health op leaves a suspended rig alone: it is neither checked
+// nor recovered, and its state does not fail the city's health. The first
+// health op after resume covers it again.
+func TestProviderOwnedHealthSkipsSuspendedRig(t *testing.T) {
+	city := newFanoutTestCity(t, "b")
+	setRigSuspendedForTest(t, city.path, "b", true)
+	if err := healthBeadsProviderContext(context.Background(), city.path, false); err != nil {
+		t.Fatalf("health with the failing rig suspended: %v", err)
+	}
+	if got, want := city.visited(t), beadsDirsFor(city.path, city.rigA); !reflect.DeepEqual(got, want) {
+		t.Fatalf("health visited %#v, want %#v", got, want)
+	}
+
+	setRigSuspendedForTest(t, city.path, "b", false)
+	if err := healthBeadsProviderContext(context.Background(), city.path, false); err == nil {
+		t.Fatal("health hid the failing rig after it was resumed")
+	}
+	rigB := beadsDirsFor(city.rigB)[0]
+	if got := strings.Join(city.visited(t), "\n"); !strings.Contains(got, rigB) {
+		t.Fatalf("health after resume never visited %s:\n%s", rigB, got)
+	}
+}
+
+// Suspending a rig must not strand its store processes or leave them
+// unmanaged, so every other op still reaches it.
+func TestProviderOwnedOtherOpsStillVisitSuspendedRig(t *testing.T) {
+	for _, op := range []string{"start", "stop", "shutdown", "recover"} {
+		t.Run(op, func(t *testing.T) {
+			city := newFanoutTestCity(t, "")
+			setRigSuspendedForTest(t, city.path, "b", true)
+			if err := runProviderOwnedScopesLifecycleOp(city.path, op); err != nil {
+				t.Fatalf("%s: %v", op, err)
+			}
+			if got, want := city.visited(t), beadsDirsFor(city.path, city.rigA, city.rigB); !reflect.DeepEqual(got, want) {
+				t.Fatalf("%s visited %#v, want %#v", op, got, want)
+			}
+		})
+	}
+}
+
+// A store root is dormant only when every rig that uses it is suspended.
+func TestProviderOwnedHealthVisitsRootSharedWithActiveRig(t *testing.T) {
+	cityPath := t.TempDir()
+	shared := filepath.Join(cityPath, "shared")
+	cityTOML := "[workspace]\nname = \"t\"\n" +
+		"[[rigs]]\nname = \"a\"\npath = \"" + shared + "\"\nprefix = \"aa\"\n" +
+		"[[rigs]]\nname = \"b\"\npath = \"" + shared + "\"\nprefix = \"bb\"\n"
+	if err := os.WriteFile(filepath.Join(cityPath, "city.toml"), []byte(cityTOML), 0o644); err != nil { //nolint:gosec // fixture config
+		t.Fatal(err)
+	}
+	setRigSuspendedForTest(t, cityPath, "a", true)
+	got, err := providerOwnedLifecycleScopeRoots(cityPath, "health")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{normalizePathForCompare(cityPath), normalizePathForCompare(shared)}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("health scope roots = %#v, want %#v", got, want)
+	}
+
+	setRigSuspendedForTest(t, cityPath, "b", true)
+	got, err = providerOwnedLifecycleScopeRoots(cityPath, "health")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want = want[:1]; !reflect.DeepEqual(got, want) {
+		t.Fatalf("health scope roots with both rigs suspended = %#v, want %#v", got, want)
 	}
 }

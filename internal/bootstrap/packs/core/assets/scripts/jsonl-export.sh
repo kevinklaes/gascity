@@ -2,9 +2,12 @@
 # jsonl-export — export every bead scope to JSONL and push to a git archive.
 #
 # Core exec order. All operations are deterministic: `gc bd export` per scope
-# (the city and each rig, reached through `gc bd`, so bd picks the transport),
-# jq record-count comparisons against the spike threshold, git
+# (the city and each active rig, reached through `gc bd`, so bd picks the
+# transport), jq record-count comparisons against the spike threshold, git
 # add/commit/push. No LLM judgment needed.
+#
+# Suspended rigs are left alone: their last snapshot stays in the archive, and
+# the next run after resume refreshes it.
 #
 # The archive holds bd's native export format, one issue per line with its
 # labels, dependencies and comments embedded, so a snapshot restores with
@@ -945,7 +948,7 @@ export_scope() {
     return 0
 }
 
-# Every scope is visited through bd: the city first, then each rig.
+# Every scope is visited through bd: the city first, then each active rig.
 SCOPE_SPECS="city"
 if RIG_NAMES=$(core_rig_names); then
     while IFS= read -r rig_name; do

@@ -9,7 +9,8 @@
 #
 # It is a cooldown sweep (mechanical: list gates, compare timestamps, send
 # mail — no LLM judgment), mirroring gate-sweep. Each run enumerates open
-# gates across HQ and every rig via `gc bd gate list` (open-only by default),
+# gates across HQ and every active rig via `gc bd gate list` (open-only by
+# default; suspended rigs are left alone until they are resumed),
 # keeps only `await_type == "human"` gates, and for each one older than the
 # staleness threshold whose last re-nudge is older than the re-nudge interval,
 # re-fetches the gate (`gc bd gate list` omits assignee/metadata), resolves the
