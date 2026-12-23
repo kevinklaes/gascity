@@ -2,9 +2,11 @@
 # reaper — close stale wisps with closed parents/roots, purge old closed wisps,
 # auto-close stale and TTL-expired issues, and prune closed session beads.
 #
-# Core exec order. Every bead scope (the city and each rig) is visited through
-# `gc bd --city <city> [--rig <rig>]`, and bd picks the transport for it, so
-# this script is the same for proxied, direct-server and mixed cities.
+# Core exec order. Every bead scope (the city and each active rig) is visited
+# through `gc bd --city <city> [--rig <rig>]`, and bd picks the transport for it,
+# so this script is the same for proxied, direct-server and mixed cities.
+# Suspended rigs are left alone; the next run after resume works through their
+# backlog, because selection is by age.
 # Selections that no gc bd verb can express run as read-only `gc bd sql` queries;
 # every mutation is a gc bd verb (close, update, purge, prune, delete) that owns
 # its own commit.
@@ -1027,8 +1029,9 @@ else
     order_outcome_scope_skipped "rigs" "rig list unavailable"
 fi
 
-# SCOPE_RIG_REFS lists 'rig:<name>' store refs (SQL literals) of every rig
-# scope served by the database being reaped.
+# SCOPE_RIG_REFS lists 'rig:<name>' store refs (SQL literals) of every active
+# rig scope served by the database being reaped. Roots stamped for a suspended
+# rig that shares the database wait until it is resumed.
 SCOPE_RIG_REFS=""
 while IFS= read -r scope_db; do
     [ -n "$scope_db" ] || continue

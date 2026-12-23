@@ -789,6 +789,129 @@ exit 1
 	}
 }
 
+// suspendedRigGCStub fakes a city with an active rig ("project") and a
+// suspended one ("dormant"). Every scope answers, so a script that addresses
+// the suspended rig shows up in GC_CALL_LOG instead of failing. STUB_RIG_LIST
+// overrides the rig list. The active rig holds an orphaned claim (ga-orphan)
+// and a human gate opened long ago (ga-gate).
+const suspendedRigGCStub = `#!/bin/sh
+printf '%s\n' "$*" >> "$GC_CALL_LOG"
+` + orphanSweepGateStubArm + `if [ "$1" = "--rig" ]; then
+  shift 2
+fi
+case "$1 $2" in
+  "mail send")
+    exit 0
+    ;;
+  "config explain")
+    printf 'Agent: project/worker\n  source: pack\n'
+    exit 0
+    ;;
+  "rig list")
+    if [ -n "${STUB_RIG_LIST:-}" ]; then
+      printf '%s\n' "$STUB_RIG_LIST"
+    else
+      printf '{"rigs":[{"name":"hq","hq":true,"suspended":false},{"name":"project","hq":false,"suspended":false},{"name":"dormant","hq":false,"suspended":true}]}\n'
+    fi
+    exit 0
+    ;;
+  "session list")
+    printf '{"sessions":[{"id":"keepalive","session_name":"keepalive","closed":false}],"summary":{},"filters":{},"schema_version":"1"}\n'
+    exit 0
+    ;;
+  "bd list")
+    case "$*" in
+      *"--rig project"*) printf '[{"id":"ga-orphan","status":"in_progress","assignee":"project/missing"}]\n' ;;
+      *) printf '[]\n' ;;
+    esac
+    exit 0
+    ;;
+  "bd gate")
+    case "$*" in
+      *"--rig project"*) printf '[{"id":"ga-gate","status":"open","await_type":"human","created_at":"2020-01-01T00:00:00Z"}]\n' ;;
+      *) printf '[]\n' ;;
+    esac
+    exit 0
+    ;;
+  "bd show")
+    case "$3" in
+      ga-orphan) printf '[{"id":"ga-orphan","status":"in_progress","assignee":"project/missing"}]\n' ;;
+      ga-gate) printf '[{"id":"ga-gate","status":"open","await_type":"human","assignee":"reviewer","title":"approve"}]\n' ;;
+      *) exit 1 ;;
+    esac
+    exit 0
+    ;;
+  "bd release-if-current")
+    printf 'released\n'
+    exit 0
+    ;;
+esac
+exit 1
+`
+
+// runWithSuspendedRig runs a core script against suspendedRigGCStub and
+// returns its output and the gc calls it made. rigList overrides the stub's
+// rig list when it is not empty.
+func runWithSuspendedRig(t *testing.T, script, rigList string) (output, gcCalls string) {
+	t.Helper()
+	cityDir := t.TempDir()
+	binDir := t.TempDir()
+	gcLog := filepath.Join(t.TempDir(), "gc.log")
+	writeExecutable(t, filepath.Join(binDir, "gc"), suspendedRigGCStub)
+	out, err := runScriptResult(t, coreScriptPath(script), map[string]string{
+		"GC_CITY":           cityDir,
+		"GC_CITY_PATH":      cityDir,
+		"GC_PACK_STATE_DIR": filepath.Join(cityDir, "state"),
+		"GC_CALL_LOG":       gcLog,
+		"STUB_RIG_LIST":     rigList,
+		"PATH":              binDir + string(os.PathListSeparator) + os.Getenv("PATH"),
+	})
+	if err != nil {
+		t.Fatalf("%s failed: %v\n%s", script, err, out)
+	}
+	logData, err := os.ReadFile(gcLog)
+	if err != nil {
+		t.Fatalf("ReadFile(gc log): %v", err)
+	}
+	return string(out), string(logData)
+}
+
+func TestOrphanSweepLeavesSuspendedRigAlone(t *testing.T) {
+	out, log := runWithSuspendedRig(t, "orphan-sweep.sh", "")
+	if strings.Contains(log, "--rig dormant") {
+		t.Fatalf("the suspended rig was addressed:\n%s", log)
+	}
+	if !strings.Contains(log, "bd release-if-current ga-orphan project/missing") {
+		t.Fatalf("the active rig's orphan was not reset:\n%s\n%s", out, log)
+	}
+}
+
+func TestOrphanSweepSweepsTheCityWhenEveryRigIsSuspended(t *testing.T) {
+	_, log := runWithSuspendedRig(t, "orphan-sweep.sh", `{"rigs":[{"name":"hq","hq":true},{"name":"dormant","hq":false,"suspended":true}]}`)
+	if strings.Contains(log, "--rig") {
+		t.Fatalf("a rig was addressed although every rig is suspended:\n%s", log)
+	}
+	if !strings.Contains(log, "bd list --status=in_progress") {
+		t.Fatalf("the city scope was not swept:\n%s", log)
+	}
+}
+
+func TestRenudgeStaleHumanGatesLeavesSuspendedRigAlone(t *testing.T) {
+	out, log := runWithSuspendedRig(t, "renudge-stale-human-gates.sh", "")
+	if strings.Contains(log, "--rig dormant") {
+		t.Fatalf("the suspended rig was addressed:\n%s", log)
+	}
+	for _, want := range []string{
+		"bd gate list --limit 0 --json",
+		"bd gate list --rig project --limit 0 --json",
+		"mail send reviewer ",
+	} {
+		if !strings.Contains(log, want) {
+			t.Fatalf("gc log missing %q:\n%s\n%s", want, out, log)
+		}
+	}
+}
+
 func TestOrphanSweepRevalidatesWorkBeadBeforeReset(t *testing.T) {
 	cityDir := t.TempDir()
 	binDir := t.TempDir()

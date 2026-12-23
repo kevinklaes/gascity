@@ -12,8 +12,10 @@
 # its short lookback window.
 #
 # Runs as a cooldown sweep. Each run:
-#   1. Enumerates OPEN gates across HQ and every rig (`gc bd gate list` is
-#      open-only by default), keeping only await_type == "human" gates.
+#   1. Enumerates OPEN gates across HQ and every active rig (`gc bd gate list`
+#      is open-only by default), keeping only await_type == "human" gates.
+#      Suspended rigs are left alone: their bead stores may be served on
+#      demand, and the next sweep after resume picks up any stale gate.
 #   2. For each human gate whose age exceeds GC_STALE_GATE_THRESHOLD and whose
 #      last re-nudge is older than GC_STALE_GATE_RENUDGE_INTERVAL, re-fetches
 #      the gate (the list projection omits assignee/metadata), re-verifies it
@@ -44,7 +46,7 @@
 # cadence memory intact across a transient per-rig enumeration failure, so a
 # rig that briefly fails to list does not trigger an early re-nudge storm.
 #
-# Cross-rig: gates are enumerated per scope (HQ + each non-HQ rig), so the
+# Cross-rig: gates are enumerated per scope (HQ + each active non-HQ rig), so the
 # owning rig is known without a prefix lookup; the re-fetch is scoped with
 # `--rig` (a gc flag, not a bd flag, so it routes through `gc bd`). Mail send is
 # city-scoped: recipients (mayor / human / coordinators) are city-level
@@ -116,8 +118,9 @@ NOW_EPOCH="$(date -u +%s)"
 NOW_ISO="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
 # Build the list of scopes to sweep: HQ (empty scope, bare gc bd) plus every
-# non-HQ rig. `gc bd gate list` without --rig is HQ-scoped from the city cwd,
-# so per-rig gates are invisible to a bare query — walk each rig explicitly.
+# non-HQ rig that is not suspended. `gc bd gate list` without --rig is HQ-scoped
+# from the city cwd, so per-rig gates are invisible to a bare query — walk each
+# active rig explicitly.
 # The HQ entry is excluded (gc rig list reports the city root as an hq=true
 # pseudo-rig that `gc --rig <cityName>` cannot resolve), matching orphan-sweep.
 SCOPES_FILE="$(mktemp "$PACK_STATE_DIR/.renudge-scopes.XXXXXX")"
@@ -126,7 +129,7 @@ printf '\n' > "$SCOPES_FILE" # HQ scope: an empty line
 RIGS_JSON="$(gc rig list --json 2>/dev/null || true)"
 if [ -n "$RIGS_JSON" ]; then
     printf '%s' "$RIGS_JSON" \
-        | jq -r '(.rigs // [])[] | select(.hq != true) | .name' 2>/dev/null \
+        | jq -r '(.rigs // [])[] | select(.hq != true and .suspended != true) | .name' 2>/dev/null \
         >> "$SCOPES_FILE" || true
 fi
 

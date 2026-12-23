@@ -14,6 +14,9 @@
 # whose config and session records are gone -- is never released; it is
 # counted, named, and declared as a partial outcome (gastownhall/gascity#5955).
 #
+# Suspended rigs are left alone: their bead stores may be served on demand, and
+# the next run after resume resets whatever was orphaned.
+#
 # Does NOT do worktree salvage — cities that staff a work-health patrol role
 # (e.g. the gastown pack's witness) handle that separately.
 #
@@ -35,10 +38,10 @@ esac
 # recipient alias that resolves in every city, including core-only ones.
 ESCALATION_TARGET="${GC_ESCALATION_TARGET:-human}"
 
-# Step 1: Collect in-progress beads from HQ and every rig whose session
+# Step 1: Collect in-progress beads from HQ and every active rig whose session
 # liveness can be determined.
 # `gc bd list` without --rig is HQ-scoped from the city cwd, so per-rig
-# beads are invisible to a bare query — walk every rig explicitly.
+# beads are invisible to a bare query — walk every active rig explicitly.
 TMP=$(mktemp) || exit 0
 SESSION_TMP=$(mktemp) || {
     rm -f "$TMP"
@@ -49,7 +52,7 @@ trap 'rm -f "$TMP" "$SESSION_TMP"' EXIT
 RIG_NAMES=""
 RIG_LIST=$(gc rig list --json 2>/dev/null) || RIG_LIST=""
 if [ -n "$RIG_LIST" ]; then
-    RIG_NAMES=$(echo "$RIG_LIST" | jq -r '.rigs[] | select(.hq == false) | .name' 2>/dev/null) || RIG_NAMES=""
+    RIG_NAMES=$(echo "$RIG_LIST" | jq -r '.rigs[] | select(.hq == false and .suspended != true) | .name' 2>/dev/null) || RIG_NAMES=""
 fi
 
 append_session_list() {
