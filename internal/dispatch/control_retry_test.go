@@ -132,6 +132,25 @@ func TestClassifyControllerErrorTiers(t *testing.T) {
 		// unreachable must never burn the bounded budget. Order-independence is
 		// pinned separately by TestAvailabilityTierWinsRegardlessOfTableOrder.
 		{name: "refusal during an outage", err: errors.New("cannot close blocked issue: x is blocked by [y]: bad connection"), want: TierAvailability},
+		// bd's HTTP client: no answer at all, whatever the reason was.
+		{name: "bd serve no route to host", err: errors.New("cannot reach bd serve at https://bd.example: getIssue: TCP connection to 192.0.2.10:443 failed (dial tcp 192.0.2.10:443: connect: no route to host)"), want: TierAvailability},
+		{name: "bd serve unreachable with the reason cut off", err: errors.New("cannot reach bd serve at https://bd.example: getIssue: TCP connection to 192.0.2.10:443 failed (dial tcp "), want: TierAvailability},
+		{name: "bd serve name does not resolve", err: errors.New("cannot reach bd serve at https://bd.example: getIssue: cannot resolve bd.example: no such host"), want: TierAvailability},
+		// An answer that says to come back later, from bd serve or its proxy.
+		{name: "bd serve 503 with a code", err: errors.New("getIssue: bd serve at https://bd.example answered 503 busy: the store is busy"), want: TierAvailability},
+		{name: "bd serve 502 without a code", err: errors.New("getIssue: bd serve at https://bd.example answered 502"), want: TierAvailability},
+		{name: "bd serve 504 without a code", err: errors.New("getIssue: bd serve at https://bd.example answered 504"), want: TierAvailability},
+		// Any other 5xx is the server's own fault: retried, but bounded.
+		{name: "bd serve 500", err: errors.New("getIssue: bd serve at https://bd.example answered 500 internal: internal error (request_id r1)"), want: TierSemantic},
+		{name: "bd serve 500 joined with no answer", err: errors.Join(
+			errors.New("getIssue: bd serve at https://bd.example answered 500 internal: internal error (request_id r1)"),
+			errors.New("cannot reach bd serve at https://bd.example: getIssue: TCP connection to 192.0.2.10:443 failed (dial tcp "),
+		), want: TierAvailability},
+		// Real refusals stay hard, and only the status in bd's phrase counts.
+		{name: "bd serve 401", err: errors.New("getIssue: bd serve at https://bd.example answered 401 unauthorized: invalid token"), want: TierNone},
+		{name: "bd serve 400 with 5xx numbers elsewhere", err: errors.New("getIssue: bd serve at https://bd.example:5030 answered 400 invalid_request: issue 503 is malformed"), want: TierNone},
+		{name: "bd serve redirect", err: errors.New("getIssue: bd serve at https://bd.example answered 302 redirecting to https://login.example/"), want: TierNone},
+		{name: "bd serve response too large", err: errors.New("getIssue: response from bd serve at https://bd.example exceeds the 1048576-byte limit"), want: TierNone},
 	}
 
 	for _, tt := range tests {

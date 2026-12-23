@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -465,6 +466,10 @@ const (
 	// graph state. Repeating the question cannot change the answer, so a
 	// refusal that outlives its budget is a graph bug, not weather, and the
 	// caller escalates it loudly instead of retrying forever.
+	//
+	// It also holds a server fault: a 5xx from bd serve other than 502, 503 and
+	// 504. That answer can change, but the same request will probably fail
+	// again, and a server that is up can usually record the budget.
 	TierSemantic
 )
 
@@ -524,6 +529,9 @@ var transientNeedles = []transientNeedle{
 	{needle: "dolt circuit breaker is open", tier: TierAvailability},
 	{needle: "server appears down, failing fast", tier: TierAvailability},
 	{needle: "dolt server unreachable", tier: TierAvailability},
+	// bd's HTTP client puts every failure to get an answer from bd serve under
+	// this one prefix, whatever the operating system's reason was.
+	{needle: "cannot reach bd serve", tier: TierAvailability},
 	// A store read that times out never answered, so it is Tier A wherever it
 	// is raised. isTransientWorkQueryFailure already said so for the drain
 	// work-query path (6d74360fc5); scoping it to that one message prefix left
@@ -532,6 +540,16 @@ var transientNeedles = []transientNeedle{
 	// workflow outcome" (gastownhall/gascity#5729).
 	{needle: "timed out after", tier: TierAvailability},
 }
+
+// A 5xx from bd serve is matched on the status in bd's own phrase, because the
+// URL sits between the fixed words and a bare number could come from a port, a
+// bead id or a title. The input is already lowercased.
+var (
+	// The server, or the proxy in front of it, says to come back later.
+	bdServeUnavailable = regexp.MustCompile(`bd serve at \S+ answered 50[234]\b`)
+	// Any other 5xx: the server answered with a fault of its own.
+	bdServeFault = regexp.MustCompile(`bd serve at \S+ answered 5\d\d\b`)
+)
 
 // ClassifyControllerError is the dispatch/store transient classifier for
 // control spawn and spawn-state update boundaries. Prefer typed checks when
@@ -565,6 +583,12 @@ func ClassifyControllerError(err error) ControllerErrorTier {
 		return TierAvailability
 	}
 	tier := TierNone
+	switch {
+	case bdServeUnavailable.MatchString(msg):
+		return TierAvailability
+	case bdServeFault.MatchString(msg):
+		tier = TierSemantic
+	}
 	for _, entry := range transientNeedles {
 		// An undeclared tier fails closed: the needle stops matching, so the
 		// error escalates on its own instead of inheriting unbounded retry.

@@ -6754,6 +6754,59 @@ func TestRunWorkflowServeFollowSurvivesDoltCircuitBreakerOutage(t *testing.T) {
 	}
 }
 
+// TestRunWorkflowServeFollowSurvivesUnreachableBdServe: a work query that can't
+// reach bd serve must not end the loop, which then processes the queue. The
+// cause is one that only bd's own prefix identifies as an outage.
+func TestRunWorkflowServeFollowSurvivesUnreachableBdServe(t *testing.T) {
+	eventsDir := t.TempDir()
+	ep := newTestProvider(t, eventsDir)
+
+	prevList := workflowServeList
+	prevControl := controlDispatcherServe
+	prevProvider := workflowServeOpenEventsProvider
+	prevWait := workflowServeWaitForWake
+	t.Cleanup(func() {
+		workflowServeList = prevList
+		controlDispatcherServe = prevControl
+		workflowServeOpenEventsProvider = prevProvider
+		workflowServeWaitForWake = prevWait
+	})
+
+	workflowServeOpenEventsProvider = func(io.Writer) (events.Provider, error) { return ep, nil }
+	workflowServeWaitForWake = func(_ <-chan workflowWatchResult, _ time.Duration, _ int) (bool, error) {
+		return false, nil
+	}
+
+	unreachableErr := fmt.Errorf("querying control work: running work query %q: exit status 1: cannot reach bd serve at https://bd.example: listReady: TCP connection to 192.0.2.10:443 failed (dial tcp 192.0.2.10:443: connect: no route to host)", "bd ready")
+	fatalErr := errors.New("malformed work query: jq: command not found")
+	calls := 0
+	workflowServeList = func(_, _ string, _ map[string]string) ([]hookBead, error) {
+		calls++
+		switch calls {
+		case 1:
+			return nil, unreachableErr
+		case 2:
+			return []hookBead{{ID: "gc-queued", Metadata: map[string]string{"gc.kind": "scope-check"}}}, nil
+		default:
+			return nil, fatalErr
+		}
+	}
+	var processed []string
+	controlDispatcherServe = func(_, _ string, beadID string, _ io.Writer, _ io.Writer) error {
+		processed = append(processed, beadID)
+		return nil
+	}
+
+	agent := config.Agent{Name: config.ControlDispatcherAgentName}
+	err := runWorkflowServeFollow(agent, t.TempDir(), t.TempDir(), agent.EffectiveWorkQuery(), nil, io.Discard)
+	if !errors.Is(err, fatalErr) {
+		t.Fatalf("runWorkflowServeFollow err = %v, want fatal error after surviving the unreachable store", err)
+	}
+	if len(processed) != 1 || processed[0] != "gc-queued" {
+		t.Fatalf("processed beads = %v, want exactly [gc-queued]", processed)
+	}
+}
+
 func TestWorkflowEventRelevantAcceptsBeadLifecycleEvents(t *testing.T) {
 	for _, evt := range []events.Event{
 		{Type: events.BeadCreated},
