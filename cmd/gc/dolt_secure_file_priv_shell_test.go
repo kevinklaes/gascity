@@ -151,8 +151,10 @@ type shellACLMark int
 const (
 	// shellACLMarkAsLs keeps the mode string as ls prints it.
 	shellACLMarkAsLs shellACLMark = iota
-	// shellACLMarkAdded appends a "+", whether or not the directory carries an
-	// ACL.
+	// shellACLMarkAdded ends the mode string in a "+", whether or not the
+	// directory carries an ACL. As in ls, there is one mark at most: the "+"
+	// takes the place of a "." (GNU ls, an SELinux label and no ACL) or an
+	// "@" (macOS ls, extended attributes).
 	shellACLMarkAdded
 	// shellACLMarkHidden drops the "+", as BusyBox ls marks no ACL.
 	shellACLMarkHidden
@@ -180,7 +182,7 @@ func shellOwnedOnlySetupACL(own string, privateGID int, mark shellACLMark, getfa
 	markOwn := ""
 	switch mark {
 	case shellACLMarkAdded:
-		markOwn = `if (path == own) mode = mode "+"; `
+		markOwn = `if (path == own) { sub(/[.+@]$/, "", mode); mode = mode "+" } `
 	case shellACLMarkHidden:
 		markOwn = `if (path == own) sub(/\+$/, "", mode); `
 	}

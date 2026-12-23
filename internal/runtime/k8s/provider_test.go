@@ -1840,7 +1840,9 @@ func TestStartAllowsOneShotLifecycleCommands(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			fake := newFakeK8sOps()
 			p := newProviderWithOps(fake)
-			p.postStartSettle = 100 * time.Millisecond
+			// Never waited out when the test passes, so it can leave ample
+			// room for a slow machine.
+			p.postStartSettle = 10 * time.Second
 
 			hasSessionCalls := 0
 			fake.execFunc = func(_ string, cmd []string) (string, error) {
@@ -1969,21 +1971,22 @@ func TestStartSucceedsWhenSessionStaysAlive(t *testing.T) {
 func TestStartHonorsCancellationDuringPostStartSettle(t *testing.T) {
 	fake := newFakeK8sOps()
 	p := newProviderWithOps(fake)
-	p.postStartSettle = 100 * time.Millisecond
+	// Never waited out when the test passes, so it can leave ample room for a
+	// slow machine.
+	p.postStartSettle = 10 * time.Second
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 
 	hasSessionCalls := 0
 	fake.execFunc = func(_ string, cmd []string) (string, error) {
 		if len(cmd) >= 3 && cmd[0] == "tmux" && cmd[1] == "has-session" {
 			hasSessionCalls++
+			// The settle follows this check, so cancel only from here on.
+			time.AfterFunc(10*time.Millisecond, cancel)
 		}
 		return "", nil
 	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	go func() {
-		time.Sleep(10 * time.Millisecond)
-		cancel()
-	}()
 
 	cfg := runtime.Config{
 		Command:      "claude --session-id fresh-key",
