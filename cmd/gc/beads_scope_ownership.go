@@ -430,7 +430,8 @@ func providerOwnedOpRetires(op string) bool {
 // per-scope work: returning at the first refusal leaves every later scope's
 // `bd db-proxy-child` and `dolt sql-server` resident, and a rerun repeats the
 // same short-circuit because the refusing scope is still visited first. Health
-// answers for the whole city too — one bad scope must not hide the state of
+// answers for every scope that is not dormant (see
+// providerOwnedLifecycleScopeRoots) — one bad scope must not hide the state of
 // the others. A starting op keeps the opposite contract: bringing up a rig
 // under a city scope that just refused is not a recovery, it is a second owner.
 //
@@ -452,6 +453,13 @@ func providerOwnedOpVisitsEveryScope(op string) bool {
 // add. Those scopes must not be revived by start or health, but their bd
 // processes are still this city's to stop, and for the same reason a city.toml
 // that no longer parses must not strand them either.
+//
+// The health op leaves out rigs that are suspended in effect. It runs
+// periodically, and a suspended rig is dormant: its store may be served on
+// demand, and a health check would keep it from ever going idle. A root that
+// the city or an active rig also uses is still visited, and the first health
+// op after resume covers the rig again. Starting, stopping and recovering keep
+// the full list, so suspending a rig never strands its store processes.
 func providerOwnedLifecycleScopeRoots(cityPath, op string) ([]string, error) {
 	roots := make([]string, 0, 4)
 	seen := make(map[string]struct{}, 4)
@@ -474,8 +482,12 @@ func providerOwnedLifecycleScopeRoots(cityPath, op string) ([]string, error) {
 	cfg, cfgErr := loadCityConfigWithoutBuiltinPackRefresh(cityPath, io.Discard)
 	if cfgErr == nil && cfg != nil {
 		resolveRigPaths(cityPath, cfg.Rigs)
+		var dormant map[string]bool
+		if op == "health" {
+			dormant = buildEffectiveSuspendedRigNames(cfg, loadSuspensionStateBestEffort(cityPath))
+		}
 		for _, rig := range cfg.Rigs {
-			if strings.TrimSpace(rig.Path) != "" {
+			if strings.TrimSpace(rig.Path) != "" && !dormant[rig.Name] {
 				add(rig.Path)
 			}
 		}

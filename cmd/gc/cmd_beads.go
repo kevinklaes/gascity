@@ -355,6 +355,8 @@ Delegates to the provider's lifecycle health operation. For exec
 providers (including bd/dolt), the script handles multi-tier checking
 and recovery internally. For the file provider, always succeeds (no-op).
 
+Suspended rigs are not checked until they are resumed.
+
 Also used by the beads-health system order for periodic monitoring.`,
 		Example: `  gc beads health
   gc beads health --quiet
