@@ -788,6 +788,11 @@ func makeSourceWorkflowLocker(ctx context.Context, cityPath string, cfg *config.
 // The hop is scope-guarded by controlGraphBinding, so rig scopes keep their own
 // stores; a relocated scope does not open the scope store at all, because that
 // would be a bd process this scan never reads.
+//
+// Suspended rigs are listed too. Source links point only upward, so a launch
+// bead or root in a suspended rig is visible nowhere else, and a suspended rig
+// can still hold a workflow that has not finished. Periodic maintenance may skip
+// suspended rigs; this scan may not, because its answer closes the source bead.
 func makeSourceWorkflowStoresLister(cityPath string, cfg *config.City) func() ([]dispatch.SourceWorkflowStore, error) {
 	return makeSourceWorkflowStoresListerWithOpenStore(cityPath, cfg, func(dir string) (beads.Store, error) {
 		if binding, relocated := controlGraphBinding(cityPath, dir); relocated {
