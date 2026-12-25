@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -6251,7 +6252,7 @@ case "$1" in
         printf '[{"id":"%s","status":"open","title":"Open bead"}]\n' "$2"
         ;;
       ga-deleted)
-        printf 'issue not found\n' >&2
+        printf 'Issue ga-deleted not found\n' >&2
         exit 1
         ;;
     esac
@@ -6353,6 +6354,119 @@ exit 0
 	}
 	if got := counts["ga-loop"]; got != 1 {
 		t.Fatalf("new loop count = %d, want 1\nledger: %s", got, ledgerData)
+	}
+}
+
+// TestSpawnStormDetectForgetsOnlyClosedOrMissingBeads pins what may drop a
+// tracked bead's reset count: the bead came back closed, or the store says it
+// does not exist. One lookup decides, and no text of the bead itself takes part.
+func TestSpawnStormDetectForgetsOnlyClosedOrMissingBeads(t *testing.T) {
+	tests := []struct {
+		name string
+		// lookup is the stub's shell code for each lookup of ga-tracked; $n is
+		// how many there have been, this one included.
+		lookup   string
+		wantKept bool
+	}{
+		{
+			name: "store answers 503",
+			lookup: `echo 'Error fetching ga-tracked: getIssue: bd serve at http://127.0.0.1:1 answered 503 Service Unavailable' >&2
+      exit 1`,
+			wantKept: true,
+		},
+		{
+			name: "a second lookup would succeed with not found in the title",
+			lookup: `if [ "$n" -eq 1 ]; then
+        echo 'Error fetching ga-tracked: getIssue: context deadline exceeded' >&2
+        exit 1
+      fi
+      echo '[{"id":"ga-tracked","status":"open","title":"tool says not found"}]'
+      exit 0`,
+			wantKept: true,
+		},
+		{
+			name: "store says the id does not exist",
+			lookup: `echo 'gc bd: answering from the city store' >&2
+      echo 'Issue ga-tracked not found' >&2
+      exit 1`,
+		},
+		{
+			name: "bead is closed",
+			lookup: `echo '[{"id":"ga-tracked","status":"closed","title":"Done"}]'
+      exit 0`,
+		},
+		{
+			name: "success with an empty list",
+			lookup: `echo '[]'
+      exit 0`,
+			wantKept: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cityDir := t.TempDir()
+			binDir := t.TempDir()
+			stateDir := t.TempDir()
+			showLog := filepath.Join(t.TempDir(), "show.log")
+			ledger := filepath.Join(stateDir, "spawn-storm-counts.json")
+			if err := os.WriteFile(ledger, []byte(`{"ga-tracked":5}`), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			writeExecutable(t, filepath.Join(binDir, "gc"), `#!/bin/sh
+case "$1 $2" in
+  "bd list")
+    echo '[{"id":"ga-loop","status":"open","metadata":{"recovered":"true"}}]'
+    exit 0
+    ;;
+  "bd show")
+    echo "$3" >> "$SHOW_LOG"
+    if [ "$3" = "ga-tracked" ]; then
+      n=$(grep -c '^ga-tracked$' "$SHOW_LOG")
+      `+tt.lookup+`
+    fi
+    echo '[{"id":"ga-loop","status":"open","title":"Open bead"}]'
+    exit 0
+    ;;
+esac
+exit 1
+`)
+
+			runScript(t, coreScriptPath("spawn-storm-detect.sh"), map[string]string{
+				"GC_CITY":               cityDir,
+				"GC_CITY_PATH":          cityDir,
+				"GC_PACK_STATE_DIR":     stateDir,
+				"SHOW_LOG":              showLog,
+				"SPAWN_STORM_THRESHOLD": "99",
+				"PATH":                  binDir + string(os.PathListSeparator) + os.Getenv("PATH"),
+			})
+
+			ledgerData, err := os.ReadFile(ledger)
+			if err != nil {
+				t.Fatalf("ReadFile(ledger): %v", err)
+			}
+			var counts map[string]int
+			if err := json.Unmarshal(ledgerData, &counts); err != nil {
+				t.Fatalf("Unmarshal(ledger): %v\n%s", err, ledgerData)
+			}
+			want := map[string]int{"ga-loop": 1}
+			if tt.wantKept {
+				want["ga-tracked"] = 5
+			}
+			if !maps.Equal(counts, want) {
+				t.Errorf("ledger = %v, want %v", counts, want)
+			}
+
+			showData, err := os.ReadFile(showLog)
+			if err != nil {
+				t.Fatalf("ReadFile(show log): %v", err)
+			}
+			shown := strings.Fields(string(showData))
+			slices.Sort(shown)
+			if wantShown := []string{"ga-loop", "ga-tracked"}; !slices.Equal(shown, wantShown) {
+				t.Errorf("lookups = %v, want one for each tracked id %v", shown, wantShown)
+			}
+		})
 	}
 }
 
