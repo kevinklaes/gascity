@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -153,7 +154,7 @@ EOF
 	    fi
     ;;
 esac
-exit 1
+`+bdShowNotFoundStubArm+`exit 1
 `)
 
 	env := map[string]string{
@@ -258,7 +259,7 @@ EOF
     fi
     ;;
 esac
-exit 1
+`+bdShowNotFoundStubArm+`exit 1
 `)
 }
 
@@ -400,7 +401,7 @@ EOF
     fi
     ;;
 esac
-exit 1
+`+bdShowNotFoundStubArm+`exit 1
 `)
 }
 
@@ -554,7 +555,7 @@ EOF
 	    fi
     ;;
 esac
-exit 1
+`+bdShowNotFoundStubArm+`exit 1
 `)
 
 	env := map[string]string{
@@ -837,7 +838,10 @@ case "$1 $2" in
     case "$3" in
       ga-orphan) printf '[{"id":"ga-orphan","status":"in_progress","assignee":"project/missing"}]\n' ;;
       ga-gate) printf '[{"id":"ga-gate","status":"open","await_type":"human","assignee":"reviewer","title":"approve"}]\n' ;;
-      *) exit 1 ;;
+      *)
+        echo "Issue $3 not found" >&2
+        exit 1
+        ;;
     esac
     exit 0
     ;;
@@ -1060,7 +1064,7 @@ EOF
     fi
     ;;
 esac
-exit 1
+`+bdShowNotFoundStubArm+`exit 1
 `)
 
 	env := map[string]string{
@@ -1333,9 +1337,9 @@ func TestOrphanSweepTreatsPoolSessionNameSelfProbeAsUnverifiable(t *testing.T) {
 			// The session list carries an unrelated keepalive row but not the
 			// pool seat: the transient window in which a cycling seat is
 			// absent from the snapshot, which drops the sweep through to the
-			// self-probe fail-safe. `bd show <assignee>` is left unhandled so
-			// it exits non-zero, exactly as the real binary does when handed a
-			// session name instead of a bead id. Both seats reconstruct from
+			// self-probe fail-safe. `bd show <assignee>` answers "not found",
+			// exactly as the real binary does when handed a session name
+			// instead of a bead id. Both seats reconstruct from
 			// these configured agents, which is what marks them as seats
 			// rather than ephemeral sessions.
 			writeExecutable(t, filepath.Join(binDir, "gc"), fmt.Sprintf(`#!/bin/sh
@@ -1392,7 +1396,7 @@ EOF
     fi
     ;;
 esac
-exit 1
+`+bdShowNotFoundStubArm+`exit 1
 `, tt.workID, tt.assignee, tt.workID, tt.workID, tt.assignee))
 
 			env := map[string]string{
@@ -1635,7 +1639,7 @@ EOF
 	    fi
     ;;
 esac
-exit 1
+`+bdShowNotFoundStubArm+`exit 1
 `)
 
 	env := map[string]string{
@@ -1762,7 +1766,7 @@ EOF
 	    fi
     ;;
 esac
-exit 1
+`+bdShowNotFoundStubArm+`exit 1
 `)
 
 	env := map[string]string{
@@ -1889,7 +1893,7 @@ EOF
 	    fi
     ;;
 esac
-exit 1
+`+bdShowNotFoundStubArm+`exit 1
 `)
 
 	env := map[string]string{
@@ -2209,6 +2213,7 @@ if [ "$*" = "bd show $ORPHAN_SWEEP_ORPHAN_ID --json" ]; then
   exit 0
 fi
 if [ "$*" = "bd show $ORPHAN_SWEEP_ORPHAN_ASSIGNEE --json" ]; then
+  echo "Issue $ORPHAN_SWEEP_ORPHAN_ASSIGNEE not found" >&2
   exit 1
 fi
 if [ "$*" = "bd update $ORPHAN_SWEEP_ORPHAN_ID --append-notes orphan-sweep: reset from assignee $ORPHAN_SWEEP_ORPHAN_ASSIGNEE -- no live session matched" ]; then
@@ -2482,7 +2487,7 @@ EOF
 	    fi
     ;;
 esac
-exit 1
+`+bdShowNotFoundStubArm+`exit 1
 `)
 
 	env := map[string]string{
@@ -2683,7 +2688,7 @@ EOF
     fi
     ;;
 esac
-exit 1
+`+bdShowNotFoundStubArm+`exit 1
 `)
 
 	env := map[string]string{
@@ -2781,7 +2786,7 @@ EOF
     fi
     ;;
 esac
-exit 1
+`+bdShowNotFoundStubArm+`exit 1
 `)
 
 	env := map[string]string{
@@ -2815,6 +2820,273 @@ exit 1
 	}
 	if !strings.Contains(log, "orphan-sweep") {
 		t.Fatalf("cause note did not name orphan-sweep as the actor:\n%s", log)
+	}
+}
+
+// orphanSweepSessionLookupGC fakes a city with one in-progress bead, ga-work,
+// claimed by $STUB_ASSIGNEE, which no session list shows. The lookup of the
+// assignee answers with STUB_LOOKUP_STDOUT, STUB_LOOKUP_STDERR and
+// STUB_LOOKUP_EXIT, and records the folder and GC_RIG it ran with in
+// STUB_LOOKUP_SCOPE_LOG.
+const orphanSweepSessionLookupGC = `#!/bin/sh
+printf '%s\n' "$*" >> "$GC_CALL_LOG"
+` + orphanSweepGateStubArm + `case "$1 $2" in
+  "mail send" | "bd update")
+    exit 0
+    ;;
+  "config explain")
+    printf 'Agent: project/worker\n  source: pack\n'
+    exit 0
+    ;;
+  "rig list")
+    printf '{"rigs":[{"name":"hq","hq":true}]}\n'
+    exit 0
+    ;;
+  "session list")
+    printf '{"sessions":[{"id":"keepalive","session_name":"keepalive","closed":false}],"summary":{},"filters":{},"schema_version":"1"}\n'
+    exit 0
+    ;;
+  "bd list")
+    printf '[{"id":"ga-work","status":"in_progress","assignee":"%s"}]\n' "$STUB_ASSIGNEE"
+    exit 0
+    ;;
+  "bd show")
+    if [ "$3" = "ga-work" ]; then
+      printf '[{"id":"ga-work","status":"in_progress","assignee":"%s"}]\n' "$STUB_ASSIGNEE"
+      exit 0
+    fi
+    printf '%s|%s\n' "$(pwd -P)" "${GC_RIG:-}" >> "$STUB_LOOKUP_SCOPE_LOG"
+    if [ -n "$STUB_LOOKUP_STDERR" ]; then printf '%s\n' "$STUB_LOOKUP_STDERR" >&2; fi
+    if [ -n "$STUB_LOOKUP_STDOUT" ]; then printf '%s\n' "$STUB_LOOKUP_STDOUT"; fi
+    exit "$STUB_LOOKUP_EXIT"
+    ;;
+  "bd release-if-current")
+    printf 'released\n'
+    exit 0
+    ;;
+esac
+exit 1
+`
+
+// TestOrphanSweepReleasesOnlyOnClearNotFound pins which answers to the session
+// lookup may cost a holder its claim: only the store's own "this id does not
+// exist". A store that is busy, unreachable or answers something unreadable
+// says nothing about the holder, which may still be running.
+func TestOrphanSweepReleasesOnlyOnClearNotFound(t *testing.T) {
+	const (
+		released     = "orphan-sweep: reset 1 orphaned beads"
+		unverifiable = "orphan-sweep: reset 0 orphaned beads, skipped 1 unverifiable"
+		silent       = ""
+	)
+	const errorJSON = `{"error":"lookup failed"}`
+	tests := []struct {
+		name     string
+		assignee string
+		exit     string
+		stdout   string
+		stderr   string
+		want     string
+	}{
+		{
+			name:   "store answers 503",
+			exit:   "1",
+			stdout: errorJSON,
+			stderr: "Error fetching ho-wisp-abc123: getIssue: bd serve at http://127.0.0.1:1 answered 503 Service Unavailable",
+			want:   unverifiable,
+		},
+		{
+			name:   "store times out",
+			exit:   "1",
+			stdout: errorJSON,
+			stderr: "Error fetching ho-wisp-abc123: getIssue: context deadline exceeded",
+			want:   unverifiable,
+		},
+		{
+			name:   "store says the id does not exist",
+			exit:   "1",
+			stdout: errorJSON,
+			stderr: "gc bd: answering from the city store\nwarning: a deprecated setting is in use\nIssue ho-wisp-abc123 not found\nHint: check the id",
+			want:   released,
+		},
+		{
+			name:   "session is open",
+			exit:   "0",
+			stdout: `[{"id":"ho-wisp-abc123","status":"open","issue_type":"session"}]`,
+			want:   silent,
+		},
+		{
+			name: "failure without text",
+			exit: "1",
+			want: unverifiable,
+		},
+		{
+			name:   "something else was not found",
+			exit:   "1",
+			stderr: `gc bd: rig "x" not found`,
+			want:   unverifiable,
+		},
+		{
+			name:   "another id was not found",
+			exit:   "1",
+			stderr: "Issue ho-wisp-other not found",
+			want:   unverifiable,
+		},
+		{
+			name:   "the line is only part of a longer one",
+			exit:   "1",
+			stderr: "proxy said: Issue ho-wisp-abc123 not found",
+			want:   unverifiable,
+		},
+		{
+			name:     "the id is text, not a pattern",
+			assignee: "ho-wisp-abc*",
+			exit:     "1",
+			stderr:   "Issue ho-wisp-abc123 not found",
+			want:     unverifiable,
+		},
+		{
+			name: "success without output",
+			exit: "0",
+			want: unverifiable,
+		},
+		{
+			name:   "success with an empty list",
+			exit:   "0",
+			stdout: "[]",
+			want:   unverifiable,
+		},
+		{
+			name:   "success with an error object",
+			exit:   "0",
+			stdout: errorJSON,
+			want:   unverifiable,
+		},
+		{
+			name:     "session name that is not a bead id",
+			assignee: "beads--deployer-pool",
+			exit:     "1",
+			stderr:   "Issue beads--deployer-pool not found",
+			want:     unverifiable,
+		},
+		{
+			name:     "session id with an mc prefix",
+			assignee: "mc-abc123",
+			exit:     "1",
+			stderr:   "Issue mc-abc123 not found",
+			want:     unverifiable,
+		},
+		{
+			name:     "session id taken from the end of the assignee",
+			assignee: "project__worker-gc-ho-wisp-abc123",
+			exit:     "1",
+			stderr:   "Issue project__worker-gc-ho-wisp-abc123 not found\nIssue ho-wisp-abc123 not found",
+			want:     unverifiable,
+		},
+		{
+			name:   "not found in an empty fallback database",
+			exit:   "1",
+			stderr: "Auto-importing 12 issues into empty database\nIssue ho-wisp-abc123 not found",
+			want:   unverifiable,
+		},
+		{
+			name:   "not found with another exit code",
+			exit:   "4",
+			stderr: "Issue ho-wisp-abc123 not found",
+			want:   unverifiable,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assignee := tt.assignee
+			if assignee == "" {
+				assignee = "ho-wisp-abc123"
+			}
+			cityDir := t.TempDir()
+			binDir := t.TempDir()
+			logDir := t.TempDir()
+			gcLog := filepath.Join(logDir, "gc.log")
+			writeExecutable(t, filepath.Join(binDir, "gc"), orphanSweepSessionLookupGC)
+
+			out, err := runScriptResult(t, coreScriptPath("orphan-sweep.sh"), map[string]string{
+				"GC_CITY":               cityDir,
+				"GC_CITY_PATH":          cityDir,
+				"GC_CALL_LOG":           gcLog,
+				"STUB_ASSIGNEE":         assignee,
+				"STUB_LOOKUP_EXIT":      tt.exit,
+				"STUB_LOOKUP_STDOUT":    tt.stdout,
+				"STUB_LOOKUP_STDERR":    tt.stderr,
+				"STUB_LOOKUP_SCOPE_LOG": filepath.Join(logDir, "scope.log"),
+				"PATH":                  binDir + string(os.PathListSeparator) + os.Getenv("PATH"),
+			})
+			if err != nil {
+				t.Fatalf("orphan-sweep.sh failed: %v\n%s", err, out)
+			}
+			logData, err := os.ReadFile(gcLog)
+			if err != nil {
+				t.Fatalf("ReadFile(gc log): %v", err)
+			}
+			log := string(logData)
+			if !strings.Contains(log, "bd show "+assignee+" --json") {
+				t.Fatalf("the holder's session was never looked up:\n%s", log)
+			}
+			if got := strings.TrimSpace(string(out)); got != tt.want {
+				t.Errorf("output = %q, want %q", got, tt.want)
+			}
+			wantRelease := tt.want == released
+			if got := strings.Contains(log, "bd release-if-current ga-work "+assignee); got != wantRelease {
+				t.Errorf("claim released = %v, want %v:\n%s", got, wantRelease, log)
+			}
+			if got := strings.Contains(log, "--append-notes"); got != wantRelease {
+				t.Errorf("cause note written = %v, want %v:\n%s", got, wantRelease, log)
+			}
+		})
+	}
+}
+
+// TestOrphanSweepAsksTheCityStoreAboutSessions pins which store answers the
+// session lookup. Session beads live in the city store; a sweep started from a
+// rig folder, with GC_RIG set, must not take the rig store's truthful "not
+// found" for the end of a session.
+func TestOrphanSweepAsksTheCityStoreAboutSessions(t *testing.T) {
+	cityDir := t.TempDir()
+	rigDir := t.TempDir()
+	binDir := t.TempDir()
+	logDir := t.TempDir()
+	scopeLog := filepath.Join(logDir, "scope.log")
+	writeExecutable(t, filepath.Join(binDir, "gc"), orphanSweepSessionLookupGC)
+
+	cmd := exec.Command(coreScriptPath("orphan-sweep.sh"))
+	cmd.Dir = rigDir
+	cmd.Env = mergeTestEnv(map[string]string{
+		"GC_CITY":               cityDir,
+		"GC_CITY_PATH":          cityDir,
+		"GC_RIG":                "project",
+		"GC_CALL_LOG":           filepath.Join(logDir, "gc.log"),
+		"STUB_ASSIGNEE":         "ho-wisp-abc123",
+		"STUB_LOOKUP_EXIT":      "1",
+		"STUB_LOOKUP_STDOUT":    "",
+		"STUB_LOOKUP_STDERR":    "Issue ho-wisp-abc123 not found",
+		"STUB_LOOKUP_SCOPE_LOG": scopeLog,
+		"PATH":                  binDir + string(os.PathListSeparator) + os.Getenv("PATH"),
+	})
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("orphan-sweep.sh failed: %v\n%s", err, out)
+	}
+
+	scopeData, err := os.ReadFile(scopeLog)
+	if err != nil {
+		t.Fatalf("the holder's session was never looked up: %v\n%s", err, out)
+	}
+	realCityDir, err := filepath.EvalSymlinks(cityDir)
+	if err != nil {
+		t.Fatalf("EvalSymlinks(city): %v", err)
+	}
+	for _, got := range strings.Split(strings.TrimSpace(string(scopeData)), "\n") {
+		if want := realCityDir + "|"; got != want {
+			t.Errorf("session lookup ran with folder|GC_RIG = %q, want %q", got, want)
+		}
 	}
 }
 
@@ -5994,7 +6266,7 @@ case "$1" in
         printf '[{"id":"%s","status":"open","title":"Open bead"}]\n' "$2"
         ;;
       ga-deleted)
-        printf 'issue not found\n' >&2
+        printf 'Issue ga-deleted not found\n' >&2
         exit 1
         ;;
     esac
@@ -6096,6 +6368,119 @@ exit 0
 	}
 	if got := counts["ga-loop"]; got != 1 {
 		t.Fatalf("new loop count = %d, want 1\nledger: %s", got, ledgerData)
+	}
+}
+
+// TestSpawnStormDetectForgetsOnlyClosedOrMissingBeads pins what may drop a
+// tracked bead's reset count: the bead came back closed, or the store says it
+// does not exist. One lookup decides, and no text of the bead itself takes part.
+func TestSpawnStormDetectForgetsOnlyClosedOrMissingBeads(t *testing.T) {
+	tests := []struct {
+		name string
+		// lookup is the stub's shell code for each lookup of ga-tracked; $n is
+		// how many there have been, this one included.
+		lookup   string
+		wantKept bool
+	}{
+		{
+			name: "store answers 503",
+			lookup: `echo 'Error fetching ga-tracked: getIssue: bd serve at http://127.0.0.1:1 answered 503 Service Unavailable' >&2
+      exit 1`,
+			wantKept: true,
+		},
+		{
+			name: "a second lookup would succeed with not found in the title",
+			lookup: `if [ "$n" -eq 1 ]; then
+        echo 'Error fetching ga-tracked: getIssue: context deadline exceeded' >&2
+        exit 1
+      fi
+      echo '[{"id":"ga-tracked","status":"open","title":"tool says not found"}]'
+      exit 0`,
+			wantKept: true,
+		},
+		{
+			name: "store says the id does not exist",
+			lookup: `echo 'gc bd: answering from the city store' >&2
+      echo 'Issue ga-tracked not found' >&2
+      exit 1`,
+		},
+		{
+			name: "bead is closed",
+			lookup: `echo '[{"id":"ga-tracked","status":"closed","title":"Done"}]'
+      exit 0`,
+		},
+		{
+			name: "success with an empty list",
+			lookup: `echo '[]'
+      exit 0`,
+			wantKept: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cityDir := t.TempDir()
+			binDir := t.TempDir()
+			stateDir := t.TempDir()
+			showLog := filepath.Join(t.TempDir(), "show.log")
+			ledger := filepath.Join(stateDir, "spawn-storm-counts.json")
+			if err := os.WriteFile(ledger, []byte(`{"ga-tracked":5}`), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			writeExecutable(t, filepath.Join(binDir, "gc"), `#!/bin/sh
+case "$1 $2" in
+  "bd list")
+    echo '[{"id":"ga-loop","status":"open","metadata":{"recovered":"true"}}]'
+    exit 0
+    ;;
+  "bd show")
+    echo "$3" >> "$SHOW_LOG"
+    if [ "$3" = "ga-tracked" ]; then
+      n=$(grep -c '^ga-tracked$' "$SHOW_LOG")
+      `+tt.lookup+`
+    fi
+    echo '[{"id":"ga-loop","status":"open","title":"Open bead"}]'
+    exit 0
+    ;;
+esac
+exit 1
+`)
+
+			runScript(t, coreScriptPath("spawn-storm-detect.sh"), map[string]string{
+				"GC_CITY":               cityDir,
+				"GC_CITY_PATH":          cityDir,
+				"GC_PACK_STATE_DIR":     stateDir,
+				"SHOW_LOG":              showLog,
+				"SPAWN_STORM_THRESHOLD": "99",
+				"PATH":                  binDir + string(os.PathListSeparator) + os.Getenv("PATH"),
+			})
+
+			ledgerData, err := os.ReadFile(ledger)
+			if err != nil {
+				t.Fatalf("ReadFile(ledger): %v", err)
+			}
+			var counts map[string]int
+			if err := json.Unmarshal(ledgerData, &counts); err != nil {
+				t.Fatalf("Unmarshal(ledger): %v\n%s", err, ledgerData)
+			}
+			want := map[string]int{"ga-loop": 1}
+			if tt.wantKept {
+				want["ga-tracked"] = 5
+			}
+			if !maps.Equal(counts, want) {
+				t.Errorf("ledger = %v, want %v", counts, want)
+			}
+
+			showData, err := os.ReadFile(showLog)
+			if err != nil {
+				t.Fatalf("ReadFile(show log): %v", err)
+			}
+			shown := strings.Fields(string(showData))
+			slices.Sort(shown)
+			if wantShown := []string{"ga-loop", "ga-tracked"}; !slices.Equal(shown, wantShown) {
+				t.Errorf("lookups = %v, want one for each tracked id %v", shown, wantShown)
+			}
+		})
 	}
 }
 
@@ -10572,6 +10957,15 @@ const orphanSweepGateStubArm = `if [ "$1" = "agent" ] && [ "$2" = "is-foreign" ]
 fi
 `
 
+// bdShowNotFoundStubArm answers `gc bd show <id>` the way bd does for an id that
+// does not exist. Put it after the arms for the beads a stub knows. It uses
+// echo, not printf, so it is safe inside fmt.Sprintf stubs.
+const bdShowNotFoundStubArm = `if [ "$1" = "bd" ] && [ "$2" = "show" ]; then
+  echo "Issue $3 not found" >&2
+  exit 1
+fi
+`
+
 // orphanSweepSharedRigFakeGC fakes a city that shares the rig store "shared"
 // with a neighboring city (gastownhall/gascity#5955). This city configures
 // gastown.deacon and shared/gastown.polecat; nothing is live. The in-progress
@@ -10642,6 +11036,7 @@ EOF
         printf '[%s]\n' "$row"
         exit 0
       fi
+      echo "Issue $3 not found" >&2
       exit 1
     fi
     if [ "$2" = "release-if-current" ]; then

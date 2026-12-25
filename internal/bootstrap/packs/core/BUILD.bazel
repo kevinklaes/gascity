@@ -8,6 +8,7 @@ go_library(
         "assets/prompts/graph-worker.md",
         "assets/prompts/pool-worker.template.md",
         "assets/scripts/_bd_trace.sh",
+        "assets/scripts/_bead_lookup.sh",
         "assets/scripts/cascade-nudge-on-blocker-close.sh",
         "assets/scripts/cross-rig-deps.sh",
         "assets/scripts/escalate.sh",
