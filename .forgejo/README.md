@@ -23,6 +23,21 @@ comes first. A commit that has it runs nothing from `.github/workflows`. Leave
 upstream's files there anyway: Go tests read them, and deleting them would make
 upstream merges conflict.
 
+## Heavy tests, at night
+
+`workflows/heavy.yml` runs the suites that are too long for a pull request:
+acceptance Tier A, the bead storage and review formula integration tests, and
+the `cmd/gc` tests that start real processes. The jobs run one after the other
+on `big`.
+
+It starts every night at 09:17 UTC on the default branch, and does nothing if
+that commit already has a result. The result is the commit status `heavy-tests`,
+green or red. To test a commit again, start the workflow by hand on the Actions
+page: that always runs.
+
+It moves with `.forgejo/` on a gc upgrade, and the new branch must be the repo's
+default branch: Forgejo runs a schedule only from there.
+
 ## Moving it with a gc upgrade
 
 1. Carry `.forgejo/` over to the new `hotfix/<version>-latch` branch. The
@@ -89,7 +104,7 @@ it. These are the known skips:
 | `TestPackRegistryLiveGascityPacksCatalog` | Opt-in: needs `GC_TEST_GASCITY_PACKS_REGISTRY` |
 | The Postgres case of `TestMetadataEmptyStringClearContract` | Always skips: upstream hasn't written it yet |
 | `TestConn_ExecOverRealLocalhost` | Needs passwordless ssh to localhost |
-| Process-backed `cmd/gc` tests | The fast set turns them off with `GC_FAST_UNIT=1`. They belong to `make test-cmd-gc-process-parallel` |
+| Process-backed `cmd/gc` tests | The fast set turns them off with `GC_FAST_UNIT=1`. They belong to `make test-cmd-gc-process-parallel`, which runs at night |
 | `loadavg.default_path_opens_proc_loadavg` in `scripts/test-local-concurrency.sh`, and `TestSpoolSweepCapsSuccessfulPhysicalDirectoryOpenatCalls` | They need `strace`, which we don't install: with it, the first one failed in the job container because the trace didn't show the file |
 | The six `internal/workspacesvc` tests that start a real orphan (`spawnOrphanForTest`) | They need orphans to go to PID 1. Here `tini` adopts them, because PID 1 in the job container is `sleep`, which never reaps |
 | Tests that need macOS or root | The runner is Linux and doesn't run as root |
