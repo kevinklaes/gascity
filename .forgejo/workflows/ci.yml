@@ -6,14 +6,14 @@ name: CI
 
 on:
   pull_request:
-    branches: ["hotfix/**"]
+    branches: [main]
   push:
-    branches: ["hotfix/**"]
+    branches: [main]
 
 permissions: {}
 
 # A new push to a pull request replaces its older run, which frees the only
-# `big` slot. Every push to a hotfix branch keeps its own result. The group
+# `big` slot. Every push to main keeps its own result. The group
 # uses the SHA because Forgejo leaves github.run_id empty here.
 concurrency:
   group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}

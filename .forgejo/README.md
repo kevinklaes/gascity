@@ -3,10 +3,13 @@
 This directory belongs to our fork, `kevinklaes/gascity`. Upstream doesn't have
 it, so upstream merges don't touch it.
 
+`main` is our build: an upstream release plus our fixes. Upstream's own main is
+the branch `upstream-main`; nothing runs there.
+
 ## What runs
 
-`workflows/ci.yml` runs on every pull request to a `hotfix/**` branch and on
-every push to one. There is no path filter, so every pull request gets a result.
+`workflows/ci.yml` runs on every pull request to `main` and on every push
+to it. There is no path filter, so every pull request gets a result.
 
 | Job | What it does | Runner |
 | --- | --- | --- |
@@ -35,20 +38,17 @@ that commit already has a result. The result is the commit status `heavy-tests`,
 green or red. To test a commit again, start the workflow by hand on the Actions
 page: that always runs.
 
-It moves with `.forgejo/` on a gc upgrade, and the new branch must be the repo's
-default branch: Forgejo runs a schedule only from there.
+`main` must stay the repo's default branch: Forgejo runs a schedule only from
+there.
 
 ## Moving it with a gc upgrade
 
-1. Carry `.forgejo/` over to the new `hotfix/<version>-latch` branch. The
-   triggers match `hotfix/**`, so they need no change.
+1. Merge the upstream release tag into `main` through a pull request. Keep
+   `.forgejo/` as it is.
 2. Go comes from `go.mod`, and dolt and bd come from `deps.env`. They move with
    the upgrade.
 3. Check these by hand, because nothing updates them for us: the commit SHAs of
    `actions/checkout` and `actions/setup-go`, and `ZIZMOR_VERSION`.
-
-Don't give a work branch a name that starts with `hotfix/`. Each push to it
-would start a second run next to the pull request's.
 
 ## The pre-push hook stays bypassed
 

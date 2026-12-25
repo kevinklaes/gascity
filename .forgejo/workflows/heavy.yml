@@ -6,7 +6,7 @@ name: Heavy tests
 on:
   schedule:
     # 09:17 UTC is 02:17 in Phoenix. Forgejo runs a schedule only from the
-    # default branch, which is the hotfix/<version>-latch branch.
+    # default branch, which is main.
     - cron: "17 9 * * *"
   # By hand: always runs, also on a commit that was tested before.
   workflow_dispatch:
