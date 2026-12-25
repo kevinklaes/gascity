@@ -31,6 +31,8 @@ esac
 # shellcheck disable=SC1091
 . "$__SCRIPT_DIR/_bd_trace.sh" "orphan-sweep"
 # shellcheck disable=SC1091
+. "$__SCRIPT_DIR/_bead_lookup.sh"
+# shellcheck disable=SC1091
 . "$__SCRIPT_DIR/order_outcome.sh"
 
 # Where the recovery summary goes. Cities that staff a coordinator role (e.g.
@@ -297,12 +299,19 @@ session_bead_shows_live_assignment() {
     local session_id
     local session_json
     local live_match
+    local lookup_status
     local probe_failed=0
 
     while IFS= read -r session_id; do
         [ -n "$session_id" ] || continue
-        if ! session_json=$(gc bd show "$session_id" --json 2>/dev/null); then
-            if session_probe_failure_is_unverifiable "$session_id" "$assignee"; then
+        if session_json=$(bead_lookup "$session_id"); then
+            :
+        else
+            lookup_status=$?
+            # Only a clear "doesn't exist" can count as dead, and only for a
+            # candidate the probe can really resolve.
+            if [ "$lookup_status" -ne 1 ] \
+                || session_probe_failure_is_unverifiable "$session_id" "$assignee"; then
                 probe_failed=1
             fi
             continue
