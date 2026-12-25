@@ -25,6 +25,7 @@ import (
 	"github.com/gastownhall/gascity/internal/dispatch"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/formula"
+	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/graphroute"
 	"github.com/gastownhall/gascity/internal/graphv2"
 	"github.com/gastownhall/gascity/internal/runtime"
@@ -495,6 +496,160 @@ func TestWorkflowFinalizeRetriesWhenSourceWorkflowStoreScanSkipsLiveRoot(t *test
 	}
 	if hiddenRootAfter.Status == "closed" {
 		t.Fatal("hidden root status = closed; want unchanged")
+	}
+}
+
+// TestWorkflowFinalizeReadsSuspendedRigs pins that suspending a rig does not
+// hide its stores from the scan that decides whether a source bead may close.
+func TestWorkflowFinalizeReadsSuspendedRigs(t *testing.T) {
+	const (
+		cityRef  = "city:test-city"
+		alphaRef = "rig:alpha"
+		betaRef  = "rig:beta"
+	)
+	for _, tc := range []struct {
+		name        string
+		betaOpenErr error
+	}{
+		{name: "live root keeps the source open"},
+		{name: "unopenable store is an error", betaOpenErr: errors.New("simulated unopenable store")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cityPath := t.TempDir()
+			cfg := &config.City{
+				Workspace: config.Workspace{Name: "test-city"},
+				Rigs: []config.Rig{
+					{Name: "alpha", Path: "rigs/alpha"},
+					{Name: "beta", Path: "rigs/beta"},
+				},
+			}
+			state := loadSuspensionStateBestEffort(cityPath)
+			suspendRigInState(&state, "beta")
+			if err := saveSuspensionState(fsys.OSFS{}, cityPath, state); err != nil {
+				t.Fatalf("saveSuspensionState: %v", err)
+			}
+			suspended := buildEffectiveSuspendedRigNames(cfg, loadSuspensionStateBestEffort(cityPath))
+			if !suspended["beta"] || suspended["alpha"] {
+				t.Fatalf("suspended rigs = %v, want only beta", suspended)
+			}
+
+			cityStore := beads.NewMemStore()
+			alphaStore := beads.NewMemStore()
+			betaStore := beads.NewMemStore()
+			create := func(store beads.Store, title string, metadata map[string]string) beads.Bead {
+				t.Helper()
+				bead, err := store.Create(beads.Bead{Title: title, Type: "task", Metadata: metadata})
+				if err != nil {
+					t.Fatalf("Create(%s): %v", title, err)
+				}
+				return bead
+			}
+			// MemStore ids repeat between stores, so every link names its store.
+			createLinked := func(store beads.Store, title, sourceID, sourceRef string, root bool) beads.Bead {
+				t.Helper()
+				metadata := map[string]string{
+					beadmeta.SourceBeadIDMetadataKey:         sourceID,
+					sourceworkflow.SourceStoreRefMetadataKey: sourceRef,
+				}
+				if root {
+					metadata["gc.kind"] = "workflow"
+					metadata["gc.formula_contract"] = "graph.v2"
+				}
+				return create(store, title, metadata)
+			}
+
+			citySource := create(cityStore, "city source", nil)
+			alphaLaunch := createLinked(alphaStore, "alpha launch", citySource.ID, cityRef, false)
+			alphaRoot := createLinked(alphaStore, "alpha root", alphaLaunch.ID, alphaRef, true)
+			cleanup := create(alphaStore, "cleanup", map[string]string{"gc.outcome": "pass"})
+			if err := alphaStore.Close(cleanup.ID); err != nil {
+				t.Fatalf("Close(cleanup): %v", err)
+			}
+			finalizer := create(alphaStore, "finalizer", map[string]string{
+				"gc.kind":         "workflow-finalize",
+				"gc.root_bead_id": alphaRoot.ID,
+			})
+			if err := alphaStore.DepAdd(finalizer.ID, cleanup.ID, "blocks"); err != nil {
+				t.Fatalf("DepAdd(finalizer->cleanup): %v", err)
+			}
+			if err := alphaStore.DepAdd(alphaRoot.ID, finalizer.ID, "blocks"); err != nil {
+				t.Fatalf("DepAdd(root->finalizer): %v", err)
+			}
+			betaLaunch := createLinked(betaStore, "beta launch", citySource.ID, cityRef, false)
+			createLinked(betaStore, "beta live root", betaLaunch.ID, betaRef, true)
+
+			betaOpened := false
+			openStore := func(dir string) (beads.Store, error) {
+				switch {
+				case samePath(dir, cityPath):
+					return cityStore, nil
+				case samePath(dir, filepath.Join(cityPath, "rigs/alpha")):
+					return alphaStore, nil
+				case samePath(dir, filepath.Join(cityPath, "rigs/beta")):
+					betaOpened = true
+					if tc.betaOpenErr != nil {
+						return nil, tc.betaOpenErr
+					}
+					return betaStore, nil
+				default:
+					return nil, fmt.Errorf("unexpected store path %s", dir)
+				}
+			}
+			var trace bytes.Buffer
+			result, err := dispatch.ProcessControl(alphaStore, finalizer, dispatch.ProcessOptions{
+				ResolveStoreRef: func(ref string) (beads.Store, error) {
+					switch ref {
+					case cityRef:
+						return cityStore, nil
+					case alphaRef:
+						return alphaStore, nil
+					default:
+						return nil, fmt.Errorf("unexpected store ref %s", ref)
+					}
+				},
+				SourceWorkflowStores: makeSourceWorkflowStoresListerWithOpenStore(cityPath, cfg, openStore),
+				SourceWorkflowLock:   func(_, _ string, fn func() error) error { return fn() },
+				Tracef: func(format string, args ...any) {
+					fmt.Fprintf(&trace, format+"\n", args...) //nolint:errcheck // test buffer
+				},
+			})
+
+			requireStatus := func(store beads.Store, bead beads.Bead, want string) {
+				t.Helper()
+				after, err := store.Get(bead.ID)
+				if err != nil {
+					t.Fatalf("Get(%s): %v", bead.Title, err)
+				}
+				if after.Status != want {
+					t.Errorf("%s status = %q, want %q", bead.Title, after.Status, want)
+				}
+			}
+			if !betaOpened {
+				t.Error("the suspended rig's store was not opened")
+			}
+			requireStatus(cityStore, citySource, "open")
+
+			if tc.betaOpenErr != nil {
+				if err == nil || !strings.Contains(err.Error(), "source-workflow singleton scan skipped") {
+					t.Errorf("ProcessControl error = %v, want skipped-store scan error", err)
+				}
+				requireStatus(alphaStore, finalizer, "open")
+				requireStatus(alphaStore, alphaRoot, "open")
+				return
+			}
+
+			if err != nil {
+				t.Fatalf("ProcessControl(workflow-finalize): %v", err)
+			}
+			if result.Action != "workflow-pass" {
+				t.Errorf("action = %q, want workflow-pass", result.Action)
+			}
+			requireStatus(alphaStore, alphaLaunch, "closed")
+			wantTrace := fmt.Sprintf("reason=live_child_workflow source=%s ref=%s ", citySource.ID, cityRef)
+			if !strings.Contains(trace.String(), wantTrace) {
+				t.Errorf("trace missing %q:\n%s", wantTrace, trace.String())
+			}
+		})
 	}
 }
 
