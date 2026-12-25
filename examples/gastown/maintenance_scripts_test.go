@@ -2969,6 +2969,20 @@ func TestOrphanSweepReleasesOnlyOnClearNotFound(t *testing.T) {
 			want:     unverifiable,
 		},
 		{
+			name:     "session id with an mc prefix",
+			assignee: "mc-abc123",
+			exit:     "1",
+			stderr:   "Issue mc-abc123 not found",
+			want:     unverifiable,
+		},
+		{
+			name:     "session id taken from the end of the assignee",
+			assignee: "project__worker-gc-ho-wisp-abc123",
+			exit:     "1",
+			stderr:   "Issue project__worker-gc-ho-wisp-abc123 not found\nIssue ho-wisp-abc123 not found",
+			want:     unverifiable,
+		},
+		{
 			name:   "not found in an empty fallback database",
 			exit:   "1",
 			stderr: "Auto-importing 12 issues into empty database\nIssue ho-wisp-abc123 not found",
