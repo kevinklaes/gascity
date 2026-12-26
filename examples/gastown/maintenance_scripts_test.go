@@ -10549,7 +10549,7 @@ func TestWispCompactSkipsNonEphemeralBeads(t *testing.T) {
 // crossRigDepsEnv installs a `bd` stub that handles three subcommand shapes:
 //   - `bd list --status=closed --closed-after=... --json` → returns closedJSON
 //   - `bd dep list <id> --direction=up --type=blocks --json` → returns depsJSON
-//   - `bd dep remove ...` and `bd dep add ...` → appended to BD_LOG
+//   - `bd batch` → its stdin, one write per line, is appended to BD_LOG
 //
 // BD_LOG is pre-created empty so skip-path tests can still read it.
 func crossRigDepsEnv(t *testing.T, closedJSON, depsJSON string) (bdLog string, env map[string]string) {
@@ -10597,15 +10597,15 @@ EOF
             ;;
         esac
         ;;
-      remove|add)
-        printf '%%s\n' "$*" >> "$BD_LOG"
-        exit 0
-        ;;
       *)
         echo "bd dep called with unexpected subcommand: $*" >&2
         exit 2
         ;;
     esac
+    ;;
+  batch)
+    cat >> "$BD_LOG"
+    exit 0
     ;;
   *)
     echo "bd called with unexpected subcommand: $*" >&2
@@ -10637,10 +10637,10 @@ func TestCrossRigDepsConvertsExternalBlocksToRelated(t *testing.T) {
 	}
 	s := string(log)
 	if !strings.Contains(s, "dep remove external:other-rig:rig-dep-1 external:ga-blocker") {
-		t.Fatalf("missing `bd dep remove` for external dep; bd log:\n%s", s)
+		t.Fatalf("missing `dep remove` in the `bd batch` for external dep; bd log:\n%s", s)
 	}
-	if !strings.Contains(s, "dep add external:other-rig:rig-dep-1 external:ga-blocker --type=related") {
-		t.Fatalf("missing `bd dep add ... --type=related` for external dep; bd log:\n%s", s)
+	if !strings.Contains(s, "dep add external:other-rig:rig-dep-1 external:ga-blocker related") {
+		t.Fatalf("missing `dep add ... related` in the `bd batch` for external dep; bd log:\n%s", s)
 	}
 }
 
@@ -10701,6 +10701,258 @@ func TestCrossRigDepsHandlesEmptyDepsForClosedBead(t *testing.T) {
 	}
 	if len(log) != 0 {
 		t.Fatalf("closed bead with no upward deps should not call bd dep remove/add; bd log:\n%s", log)
+	}
+}
+
+// crossRigDepsLinkStore installs a `bd` stub that stores dependency links, so
+// a test can check the link itself and not only the calls. The links file holds
+// one `<from> <to> <type>` line per link.
+//
+// As in bd, a pair holds one link, and a batch applies completely or not at
+// all. Separate `dep remove` and `dep add` calls stay supported on purpose: a
+// script that goes back to them then fails on the lost link.
+//
+// Set REFUSE in env to refuse writes: `add <id>`, `remove <id>`, or `all`. The
+// script's stderr goes to the file named by STDERR_LOG; run the returned
+// wrapper to get stdout alone.
+func crossRigDepsLinkStore(t *testing.T, closedID string, links []string) (wrapper, linksPath string, env map[string]string) {
+	t.Helper()
+	binDir := t.TempDir()
+	stateDir := t.TempDir()
+	linksPath = filepath.Join(stateDir, "links")
+	if err := os.WriteFile(linksPath, []byte(strings.Join(links, "\n")+"\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile(links): %v", err)
+	}
+
+	writeExecutable(t, filepath.Join(binDir, "bd"), `#!/bin/sh
+# apply <links file> remove|add <from> <to> [<type>]
+apply() {
+  if [ "$REFUSE" = "all" ] || [ "$REFUSE" = "$2 $3" ]; then
+    printf 'Error: store refused %s for %s\ntry again later\n' "$2" "$3" >&2
+    return 1
+  fi
+  case "$2" in
+    remove)
+      awk -v from="$3" -v to="$4" '!($1 == from && $2 == to)' "$1" > "$1.next" || return 1
+      mv -f "$1.next" "$1"
+      ;;
+    add)
+      kind="${5#--type=}"
+      have=$(awk -v from="$3" -v to="$4" '$1 == from && $2 == to { print $3 }' "$1")
+      if [ -z "$have" ]; then
+        printf '%s %s %s\n' "$3" "$4" "$kind" >> "$1"
+      elif [ "$have" != "$kind" ]; then
+        echo "Error: dependency already exists with type $have" >&2
+        return 1
+      fi
+      ;;
+    *)
+      echo "bd stub: unexpected write: $*" >&2
+      return 2
+      ;;
+  esac
+}
+
+case "$*" in
+  "list --status=closed --closed-after="*" --json")
+    printf '[{"id":"%s"}]\n' "$CLOSED_ID"
+    ;;
+  "dep list $CLOSED_ID --direction=up --type=blocks --json")
+    awk -v to="external:$CLOSED_ID" '
+      $2 == to && $3 == "blocks" { out = out sep "{\"id\":\"" $1 "\"}"; sep = "," }
+      END { print "[" out "]" }' "$LINKS"
+    ;;
+  "dep remove "*|"dep add "*)
+    shift
+    apply "$LINKS" "$@"
+    ;;
+  batch)
+    cp -f "$LINKS" "$LINKS.batch" || exit 1
+    while read -r noun verb from to kind; do
+      if [ "$noun" != "dep" ]; then
+        echo "bd stub: unexpected batch line: $noun $verb $from $to $kind" >&2
+        exit 2
+      fi
+      apply "$LINKS.batch" "$verb" "$from" "$to" "$kind" || exit $?
+    done
+    mv -f "$LINKS.batch" "$LINKS"
+    ;;
+  *)
+    echo "bd stub: unexpected call: $*" >&2
+    exit 2
+    ;;
+esac
+`)
+	writeMaintenanceGCStub(t, filepath.Join(binDir, "gc"), "#!/bin/sh\nexit 0\n")
+
+	wrapper = filepath.Join(stateDir, "run.sh")
+	writeExecutable(t, wrapper, "#!/bin/sh\nexec \"$SCRIPT\" 2>\"$STDERR_LOG\"\n")
+
+	env = map[string]string{
+		"CLOSED_ID":    closedID,
+		"GC_CITY":      t.TempDir(),
+		"GC_CITY_PATH": t.TempDir(),
+		"LINKS":        linksPath,
+		"PATH":         binDir + string(os.PathListSeparator) + os.Getenv("PATH"),
+		"REFUSE":       "",
+		"SCRIPT":       coreScriptPath("cross-rig-deps.sh"),
+		"STDERR_LOG":   filepath.Join(stateDir, "stderr.log"),
+	}
+	return wrapper, linksPath, env
+}
+
+// readSortedLines returns the file's non-empty lines in sorted order.
+func readSortedLines(t *testing.T, path string) []string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile(%s): %v", path, err)
+	}
+	var lines []string
+	for _, line := range strings.Split(string(data), "\n") {
+		if line != "" {
+			lines = append(lines, line)
+		}
+	}
+	slices.Sort(lines)
+	return lines
+}
+
+func TestCrossRigDepsKeepsLinkUnlessConverted(t *testing.T) {
+	const (
+		closedID = "ga-blocker"
+		target   = "external:" + closedID
+		dep1     = "external:other-rig:dep-1"
+		dep2     = "external:other-rig:dep-2"
+		internal = "local-dep-3"
+	)
+	tests := []struct {
+		name       string
+		links      []string
+		refuse     string
+		wantLinks  []string
+		wantStdout string
+		wantReason string // empty: no line from the script on stderr
+	}{
+		{
+			name:       "add refused",
+			links:      []string{dep1 + " " + target + " blocks"},
+			refuse:     "add " + dep1,
+			wantLinks:  []string{dep1 + " " + target + " blocks"},
+			wantReason: "store refused add for " + dep1,
+		},
+		{
+			name:       "remove refused",
+			links:      []string{dep1 + " " + target + " blocks"},
+			refuse:     "remove " + dep1,
+			wantLinks:  []string{dep1 + " " + target + " blocks"},
+			wantReason: "store refused remove for " + dep1,
+		},
+		{
+			name:       "every write refused",
+			links:      []string{dep1 + " " + target + " blocks"},
+			refuse:     "all",
+			wantLinks:  []string{dep1 + " " + target + " blocks"},
+			wantReason: "store refused remove for " + dep1,
+		},
+		{
+			name: "one refused and one converted",
+			links: []string{
+				dep1 + " " + target + " blocks",
+				dep2 + " " + target + " blocks",
+			},
+			refuse: "add " + dep1,
+			wantLinks: []string{
+				dep1 + " " + target + " blocks",
+				dep2 + " " + target + " related",
+			},
+			wantStdout: "cross-rig-deps: resolved 1 cross-rig dependencies",
+			wantReason: "store refused add for " + dep1,
+		},
+		{
+			name: "all converted and internal dependent untouched",
+			links: []string{
+				dep1 + " " + target + " blocks",
+				dep2 + " " + target + " blocks",
+				internal + " " + target + " blocks",
+			},
+			wantLinks: []string{
+				dep1 + " " + target + " related",
+				dep2 + " " + target + " related",
+				internal + " " + target + " blocks",
+			},
+			wantStdout: "cross-rig-deps: resolved 2 cross-rig dependencies",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			wrapper, linksPath, env := crossRigDepsLinkStore(t, closedID, tt.links)
+			env["REFUSE"] = tt.refuse
+
+			out, err := runScriptResult(t, wrapper, env)
+			if err != nil {
+				t.Errorf("cross-rig-deps.sh failed: %v", err)
+			}
+			if got := strings.TrimSpace(string(out)); got != tt.wantStdout {
+				t.Errorf("stdout = %q, want %q", got, tt.wantStdout)
+			}
+			if got := readSortedLines(t, linksPath); !slices.Equal(got, tt.wantLinks) {
+				t.Errorf("stored links = %q, want %q", got, tt.wantLinks)
+			}
+
+			// The stub gc prints its own warning on stderr, so only the
+			// script's lines count.
+			var reports []string
+			for _, line := range readSortedLines(t, env["STDERR_LOG"]) {
+				if strings.HasPrefix(line, "cross-rig-deps:") {
+					reports = append(reports, line)
+				}
+			}
+			if tt.wantReason == "" {
+				if len(reports) != 0 {
+					t.Errorf("unexpected stderr lines from the script: %q", reports)
+				}
+				return
+			}
+			if len(reports) != 1 {
+				t.Fatalf("stderr lines from the script = %q, want exactly one", reports)
+			}
+			// The store's answer has two lines; both must be on the one line.
+			for _, want := range []string{dep1 + " -> " + target, tt.wantReason, "try again later"} {
+				if !strings.Contains(reports[0], want) {
+					t.Errorf("stderr line %q does not contain %q", reports[0], want)
+				}
+			}
+			if strings.Contains(reports[0], dep2) {
+				t.Errorf("stderr line %q names the converted dependent %q", reports[0], dep2)
+			}
+		})
+	}
+}
+
+func TestCrossRigDepsConvertsRefusedLinkOnNextRun(t *testing.T) {
+	const (
+		closedID = "ga-blocker"
+		dep      = "external:other-rig:dep-1"
+		pair     = dep + " external:" + closedID
+	)
+	wrapper, linksPath, env := crossRigDepsLinkStore(t, closedID, []string{pair + " blocks"})
+
+	env["REFUSE"] = "add " + dep
+	if out, err := runScriptResult(t, wrapper, env); err != nil {
+		t.Fatalf("run with a refused add failed: %v\n%s", err, out)
+	}
+
+	env["REFUSE"] = ""
+	out, err := runScriptResult(t, wrapper, env)
+	if err != nil {
+		t.Fatalf("second run failed: %v\n%s", err, out)
+	}
+	if got, want := strings.TrimSpace(string(out)), "cross-rig-deps: resolved 1 cross-rig dependencies"; got != want {
+		t.Errorf("second run stdout = %q, want %q", got, want)
+	}
+	if got, want := readSortedLines(t, linksPath), []string{pair + " related"}; !slices.Equal(got, want) {
+		t.Errorf("stored links after the second run = %q, want %q", got, want)
 	}
 }
 
@@ -10886,6 +11138,10 @@ JSON
         exit 0
         ;;
     esac
+    ;;
+  batch)
+    cat >> "$BD_LOG"
+    exit 0
     ;;
 esac
 exit 0

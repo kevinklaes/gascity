@@ -58,9 +58,18 @@ while IFS= read -r closed_id; do
     fi
     while IFS= read -r dep_id; do
         # Convert blocks → related: remove blocking semantics, keep audit trail.
-        gc bd dep remove "$dep_id" "external:$closed_id" 2>/dev/null || true
-        gc bd dep add "$dep_id" "external:$closed_id" --type=related 2>/dev/null || true
-        RESOLVED=$((RESOLVED + 1))
+        # Both writes go in one `gc bd batch` transaction, so a refused write
+        # leaves the blocks link in place for the next run. The store allows one
+        # link per pair, so adding the related link first is not possible.
+        if ANSWER=$(gc bd batch 2>&1 <<EOF
+dep remove $dep_id external:$closed_id
+dep add $dep_id external:$closed_id related
+EOF
+        ); then
+            RESOLVED=$((RESOLVED + 1))
+        else
+            echo "cross-rig-deps: conversion not confirmed: $dep_id -> external:$closed_id: ${ANSWER//$'\n'/ }" >&2
+        fi
     done <<< "$EXTERNAL_DEPS"
 done <<< "$CLOSED_IDS"
 
