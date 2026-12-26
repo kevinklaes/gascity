@@ -76,7 +76,11 @@ func shellCommand(command, dir string, timeout time.Duration, env map[string]str
 // the command before it starts — it is how a caller opts into a cancellation
 // policy stronger than CommandContext's default.
 func runShellCommand(command, dir string, timeout time.Duration, env map[string]string, prepare func(*exec.Cmd)) (string, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	return runShellCommandContext(context.Background(), command, dir, timeout, env, prepare)
+}
+
+func runShellCommandContext(parent context.Context, command, dir string, timeout time.Duration, env map[string]string, prepare func(*exec.Cmd)) (string, error) {
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "sh", "-c", command)
 	cmd.WaitDelay = 2 * time.Second
@@ -89,6 +93,9 @@ func runShellCommand(command, dir string, timeout time.Duration, env map[string]
 	}
 	out, err := cmd.Output()
 	if err != nil {
+		if cause := context.Cause(parent); cause != nil {
+			err = cause
+		}
 		return "", fmt.Errorf("running command %q: %w", command, err)
 	}
 	return string(out), nil
@@ -138,9 +145,16 @@ func parseBDProbeTimeout(stderr io.Writer) time.Duration {
 
 // shellScaleCheck runs a scale_check command via sh -c and returns stdout.
 // dir sets the command's working directory. Uses bdProbeTimeoutDefault (180s)
-// unless GC_BD_PROBE_TIMEOUT overrides it.
+// unless GC_BD_PROBE_TIMEOUT overrides it. The command calls bd by itself, so
+// it isn't started for a store that has stopped answering, and it is ended when
+// its store does.
 func shellScaleCheck(command, dir string, env map[string]string) (string, error) {
-	return shellCommand(command, dir, parseBDProbeTimeout(os.Stderr), env)
+	ctx, stop, err := beads.DefaultStoreWatch().UntilSilent(context.Background(), dir, mergeRuntimeEnv(os.Environ(), env))
+	if err != nil {
+		return "", fmt.Errorf("running command %q: %w", command, err)
+	}
+	defer stop()
+	return runShellCommandContext(ctx, command, dir, parseBDProbeTimeout(os.Stderr), env, nil)
 }
 
 // shellRunHook runs a lifecycle hook command (on_death, on_boot) via

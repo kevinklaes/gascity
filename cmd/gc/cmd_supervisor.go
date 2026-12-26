@@ -1018,6 +1018,13 @@ func supervisorStatusWithOptions(stdout, stderr io.Writer, asJSON bool) int {
 	if pid > 0 {
 		ownership = supervisorDetermineUnitOwnership(pid)
 	}
+	var outages []cityStoreOutage
+	if running {
+		var err error
+		if outages, err = supervisorStoreOutages(); err != nil {
+			warnStoresNotChecked(stderr, "gc supervisor status", err)
+		}
+	}
 	if asJSON {
 		payload := map[string]any{
 			"schema_version": "1",
@@ -1043,11 +1050,19 @@ func supervisorStatusWithOptions(stdout, stderr io.Writer, asJSON bool) int {
 				payload["supervisor_unit"] = ownership.Unit
 			}
 		}
+		if len(outages) > 0 {
+			payload["store_outages"] = outages
+		}
 		if err := writeCLIJSONLine(stdout, payload); err != nil {
 			return 1
 		}
 		return 0
 	}
+	defer func() {
+		for _, outage := range outages {
+			fmt.Fprintln(stdout, storeOutageLine(outage.City+"/", outage.StoreOutage)) //nolint:errcheck // best-effort stdout
+		}
+	}()
 	switch {
 	case pid > 0:
 		fmt.Fprintf(stdout, "Supervisor is running (PID %d)\n", pid) //nolint:errcheck
@@ -1212,6 +1227,8 @@ func stopManagedCity(mc *managedCity, cityPath string, stderr io.Writer) error {
 	if mc == nil {
 		return nil
 	}
+	// A stopped city has no silent stores. If it starts again, it finds out anew.
+	defer beads.DefaultStoreWatch().DropCity(cityPath)
 	mc.cancel()
 	timeout := managedCityStopTimeout(mc)
 	var stopErr error
@@ -1273,10 +1290,11 @@ func stopManagedCity(mc *managedCity, cityPath string, stderr io.Writer) error {
 	return stopErr
 }
 
-func stopManagedCityPreservingSessions(mc *managedCity, _ string, stderr io.Writer) error {
+func stopManagedCityPreservingSessions(mc *managedCity, cityPath string, stderr io.Writer) error {
 	if mc == nil {
 		return nil
 	}
+	defer beads.DefaultStoreWatch().DropCity(cityPath)
 	if mc.cr != nil {
 		mc.cr.preserveSessionsOnShutdown()
 	}
@@ -1445,6 +1463,7 @@ func runSupervisor(stdout, stderr io.Writer) int {
 
 	// Signal handler: SIGINT/SIGTERM → shutdown, SIGHUP → immediate reconcile.
 	sigCh := make(chan os.Signal, 2)
+	defer claimSigterm(sigtermLeave)()
 	supervisorSignalNotify(sigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
 	defer signal.Stop(sigCh)
 	shutdownSignalsDone := make(chan struct{})
@@ -1662,6 +1681,10 @@ func runSupervisor(stdout, stderr io.Writer) int {
 		// while the API stays responsive.
 		notifySdState(stderr, sdnotify.Watchdog)
 	}
+
+	// The first city that starts may already have a store that doesn't answer.
+	stopStoreAlerts := startStoreAlerts(ctx, reg, registry, stderr)
+	defer stopStoreAlerts()
 
 	// Initial reconcile.
 	safeReconcile()
@@ -2066,6 +2089,7 @@ func reconcileCities(
 	// init (self-removed from cities + recorded backoff) and was then
 	// unregistered — without this, re-registering the fixed city would
 	// inherit the old backoff.
+	var forgotten []string
 	cr.BatchUpdate(func(
 		_ map[string]*managedCity,
 		_ map[string]cityInitProgress,
@@ -2080,9 +2104,13 @@ func reconcileCities(
 		for path := range initFailures {
 			if _, ok := desired[path]; !ok {
 				delete(initFailures, path)
+				forgotten = append(forgotten, path)
 			}
 		}
 	})
+	for _, path := range forgotten {
+		beads.DefaultStoreWatch().DropCity(path)
+	}
 
 	// Detect name drift: if a running city's registry name changed,
 	// schedule a stop/restart so live routing matches registry identity.
@@ -2214,6 +2242,7 @@ func startOneCity(
 			) {
 				delete(initFailures, path)
 			})
+			beads.DefaultStoreWatch().DropCity(path)
 		}
 		return
 	}

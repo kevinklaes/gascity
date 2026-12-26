@@ -51,6 +51,7 @@ var canonicalProviderAliasBindings = map[string]int{
 // disposition. bind-error means the second result is a named local; the
 // forwarding shapes below are the only reviewed multi-result pass-throughs.
 var canonicalProviderCalls = map[string]int{
+	"cmd_citystatus.go:cityStatusWithoutStore:newStatusSessionProviderForCityWithSnapshot:bind-error":                                          1,
 	"cmd_citystatus.go:cmdCityStatus:newStatusSessionProviderForCityWithSnapshot:bind-error":                                                   1,
 	"cmd_convoy_dispatch.go:runControlDispatcherWithStoreAndConfig:dispatchControlSessionProvider:bind-error":                                  2,
 	"cmd_doctor.go:buildDoctorChecks:newSessionProvider:bind-error":                                                                            1,
@@ -94,6 +95,7 @@ var canonicalProviderCalls = map[string]int{
 	"session_logs_resolve.go:resolveStoredSessionLogSource:newSessionProvider:bind-error":                                                      1,
 	"session_template_start.go:materializeSessionForAgentConfig:newSessionProvider:bind-error":                                                 1,
 	"session_template_start.go:materializeSessionForTemplateWithOptions:newSessionProvider:bind-error":                                         1,
+	"store_alert.go:storeAlertRecipient:newSessionProviderFromContext:bind-error":                                                              1,
 }
 
 // Multi-result forwarding is intentionally narrower than ordinary result

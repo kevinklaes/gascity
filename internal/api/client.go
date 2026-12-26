@@ -1854,6 +1854,13 @@ func cityInfoFromGen(g genclient.CityInfo) CityInfo {
 	if g.PhasesCompleted != nil {
 		out.PhasesCompleted = *g.PhasesCompleted
 	}
+	if g.StoreOutages != nil {
+		for _, outage := range *g.StoreOutages {
+			out.StoreOutages = append(out.StoreOutages, StoreOutage{
+				Store: outage.Store, Path: outage.Path, Since: outage.Since, LastError: outage.LastError,
+			})
+		}
+	}
 	return out
 }
 

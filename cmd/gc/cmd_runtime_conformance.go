@@ -42,6 +42,7 @@ Use --json for a machine-readable report (CI artifacts). Exits non-zero if
 any required requirement fails.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			defer claimSigterm(sigtermEndChildren)()
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
 

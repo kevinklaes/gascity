@@ -122,6 +122,28 @@ func execCommandRunner(parent context.Context, env map[string]string, withoutAmb
 		trace := newBDExecTrace(start, dir, name, args)
 		trace("start", nil)
 
+		overrides := env
+		if withoutAmbientBeads {
+			baseEnv = envWithoutPrefix(baseEnv, beadsEnvPrefix)
+			overrides = maps.Clone(env)
+			for key, value := range overrides {
+				if strings.HasPrefix(key, beadsEnvPrefix) && value == "" {
+					delete(overrides, key)
+				}
+			}
+		}
+		environ := execEnvFor(name, baseEnv, overrides)
+		store := ""
+		if name == "bd" {
+			store = storeFolderOf(dir, environ)
+			if err := admitBDCall(parent, store, execName, dir, environ); err != nil {
+				trace("refused", err)
+				return nil, err
+			}
+			// The wait for another call's result is no part of this one.
+			start = time.Now()
+		}
+
 		timeout := bdCommandTimeoutFor(name, args)
 		ctx, cancel := context.WithTimeout(parent, timeout)
 		defer cancel()
@@ -136,31 +158,18 @@ func execCommandRunner(parent context.Context, env map[string]string, withoutAmb
 		}
 
 		cmd := exec.CommandContext(ctx, execName, args...)
-		cmd.WaitDelay = 2 * time.Second
-		prepareCommandForTimeout(cmd)
 		cmd.Dir = dir
-		cmd.Cancel = func() error {
-			return killCommandTree(cmd)
+		cmd.Env = environ
+		res := bdBoundedExec.run(ctx, store, cmd)
+		out, stderr, err := res.stdout, res.stderr, res.err
+		if name == "bd" {
+			reportBDCall(parent, ctx, store, execName, dir, environ, args, start, timeout, res)
 		}
-		overrides := env
-		if withoutAmbientBeads {
-			baseEnv = envWithoutPrefix(baseEnv, beadsEnvPrefix)
-			overrides = maps.Clone(env)
-			for key, value := range overrides {
-				if strings.HasPrefix(key, beadsEnvPrefix) && value == "" {
-					delete(overrides, key)
-				}
-			}
-		}
-		cmd.Env = execEnvFor(name, baseEnv, overrides)
-		var stderr bytes.Buffer
-		cmd.Stderr = &stderr
-		out, err := cmd.Output()
 
-		recordBDExecTelemetry(name, dir, args, start, out, stderr.String(), err)
+		recordBDExecTelemetry(name, dir, args, start, out, stderr, err)
 
 		status, traceErr, resultErr := classifyBDExecResult(
-			parent, ctx, name, timeout, start, out, stderr.String(), err)
+			parent, ctx, name, timeout, start, out, stderr, err)
 		trace(status, traceErr)
 		return out, resultErr
 	}
@@ -341,9 +350,9 @@ func bdExecTimeoutError(parent context.Context, timeout time.Duration, start tim
 		if budget < 0 {
 			budget = 0
 		}
-		return fmt.Errorf("timed out after %s (caller deadline)", budget.Round(time.Millisecond))
+		return &CommandTimeoutError{Limit: budget.Round(time.Millisecond), CallerDeadline: true}
 	}
-	return fmt.Errorf("timed out after %s", timeout)
+	return &CommandTimeoutError{Limit: timeout}
 }
 
 func bdTelemetryAgentID(env map[string]string) string {
@@ -678,21 +687,29 @@ func (s *BdStore) Purge(beadsDir string, dryRun bool) (PurgeResult, error) {
 	return PurgeResult{Purged: purged}, nil
 }
 
-// execPurge runs bd purge via exec.CommandContext with a 60-second timeout.
+// bdPurgeCommandTimeout bounds bd purge.
+var bdPurgeCommandTimeout = 60 * time.Second
+
+// execPurge runs bd purge in its own process group, bounded by
+// bdPurgeCommandTimeout.
 func execPurge(dir string, env, args []string) ([]byte, error) {
+	parent := context.Background()
+	store := storeFolderOf(dir, env)
+	if err := admitBDCall(parent, store, "bd", dir, env); err != nil {
+		return nil, err
+	}
 	start := time.Now()
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	timeout := bdPurgeCommandTimeout
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 
 	cmd := exec.CommandContext(ctx, "bd", args...)
 	cmd.Dir = dir
 	cmd.Env = env
 
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-
-	err := cmd.Run()
+	res := bdBoundedExec.run(ctx, store, cmd)
+	reportBDCall(parent, ctx, store, "bd", dir, env, args, start, timeout, res)
+	err := res.err
 	traceExit := 0
 	if err != nil {
 		var exitErr *exec.ExitError
@@ -704,16 +721,16 @@ func execPurge(dir string, env, args []string) ([]byte, error) {
 	}
 	TraceBDCall("go:bdstore.execPurge", dir, args, start, traceExit, err)
 	if ctx.Err() == context.DeadlineExceeded {
-		return nil, fmt.Errorf("timed out after 60s")
+		return nil, &CommandTimeoutError{Limit: timeout}
 	}
 	if err != nil {
-		errMsg := strings.TrimSpace(stderr.String())
+		errMsg := strings.TrimSpace(res.stderr)
 		if errMsg == "" {
-			errMsg = strings.TrimSpace(stdout.String())
+			errMsg = strings.TrimSpace(string(res.stdout))
 		}
 		return nil, fmt.Errorf("%w (%s)", err, errMsg)
 	}
-	return stdout.Bytes(), nil
+	return res.stdout, nil
 }
 
 // extractJSON finds the first JSON value (object or array) in raw output
@@ -2452,7 +2469,8 @@ func (s *BdStore) runBDTransientWriteOutputWhen(shouldRetry func(error) bool, ar
 // runBDTransientRead runs a read-only bd command, retrying on transient Dolt
 // connection errors (invalid connection, broken pipe, etc.). Reads are
 // idempotent so retry is unconditional on isBdAmbiguousWriteError, with no
-// stable-ID guard needed.
+// stable-ID guard needed. A read that ran into gc's own time limit is not
+// repeated: that would only keep the caller waiting for another limit.
 func (s *BdStore) runBDTransientRead(args ...string) ([]byte, error) {
 	var (
 		out []byte
@@ -2460,7 +2478,7 @@ func (s *BdStore) runBDTransientRead(args ...string) ([]byte, error) {
 	)
 	for attempt := 1; attempt <= bdTransientReadAttempts; attempt++ {
 		out, err = s.runner(s.dir, "bd", args...)
-		if err == nil || !isBdAmbiguousWriteError(err) || attempt == bdTransientReadAttempts {
+		if err == nil || isStoreNotAnswering(err) || !isBdAmbiguousWriteError(err) || attempt == bdTransientReadAttempts {
 			return out, err
 		}
 		time.Sleep(time.Duration(attempt) * 50 * time.Millisecond)

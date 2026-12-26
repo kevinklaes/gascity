@@ -949,9 +949,11 @@ func shellWorkQueryWithEnv(command, dir string, env []string) (string, error) {
 	}
 	cmd.Env = workQueryEnvForDir(env, dir)
 	disableProductMetricsForChild(cmd)
-	var stderr bytes.Buffer
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
-	out, err := cmd.Output()
+	err := runChildGroup(cmd)
+	out := stdout.Bytes()
 	if ctx.Err() == context.DeadlineExceeded {
 		// Wrap context.DeadlineExceeded so callers can classify the timeout as
 		// transient (dispatch.IsTransientControllerError / errors.Is). Without

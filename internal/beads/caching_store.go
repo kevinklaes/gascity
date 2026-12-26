@@ -1108,6 +1108,9 @@ func (c *CachingStore) prime(ctx context.Context) error {
 			break
 		}
 		c.recordProblem(fmt.Sprintf("prime cache attempt %d/3", attempt), err)
+		if isStoreNotAnswering(err) {
+			break // The tick may be waiting for this fill; a later one tries again.
+		}
 		if attempt < 3 {
 			delay := defaultCachePrimeRetryDelay(attempt)
 			if c.primeRetryDelay != nil {

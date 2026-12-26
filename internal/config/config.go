@@ -2547,6 +2547,11 @@ type DaemonConfig struct {
 	// RestartWindow is the sliding time window for counting restarts.
 	// Duration string (e.g., "30s", "5m", "1h"). Defaults to "1h".
 	RestartWindow string `toml:"restart_window,omitempty" jsonschema:"default=1h"`
+	// StoreAlertTo is the identity of the configured named session that is told
+	// when bd stops answering for one of the city's stores, and when it answers
+	// again. The message goes straight into the running session and needs no
+	// store. Empty means that only the supervisor log and the city's events say so.
+	StoreAlertTo string `toml:"store_alert_to,omitempty"`
 	// SessionCircuitBreaker enables the named-session respawn circuit breaker.
 	// When enabled, the controller suppresses no-progress named-session respawns
 	// after the configured restart threshold is exceeded.

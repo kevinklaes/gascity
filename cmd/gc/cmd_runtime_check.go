@@ -50,6 +50,7 @@ The protocol contract is docs/reference/exec-session-provider.md.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			// Signal-aware context so Ctrl-C cancels the run; the checker
 			// stops a started conformance session on cancellation.
+			defer claimSigterm(sigtermEndChildren)()
 			ctx, stopSignals := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stopSignals()
 

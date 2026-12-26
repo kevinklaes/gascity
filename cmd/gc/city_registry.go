@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/gastownhall/gascity/internal/api"
+	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/pathutil"
 	"github.com/gastownhall/gascity/internal/supervisor"
@@ -444,6 +445,7 @@ func (r *cityRegistry) CityState(name string) api.State {
 // included in snap.all by rebuildSnapshotLocked.
 func (r *cityRegistry) ListCities() []api.CityInfo {
 	snap := r.snap.Load()
+	outages := announcedStoreOutages()
 	out := make([]api.CityInfo, 0, len(snap.all))
 	for _, v := range snap.all {
 		ci := api.CityInfo{
@@ -463,6 +465,9 @@ func (r *cityRegistry) ListCities() []api.CityInfo {
 		// Init-failure cities include the error message.
 		if v.InitFailure != nil {
 			ci.Error = v.InitFailure.lastError
+		}
+		if len(outages) > 0 {
+			ci.StoreOutages = outages[beads.ResolveStoreFolder(v.Path)]
 		}
 		out = append(out, ci)
 	}

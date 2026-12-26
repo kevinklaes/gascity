@@ -705,7 +705,7 @@ func doBd(args []string, stdout, stderr io.Writer) int {
 	}
 
 	traceStart := time.Now()
-	runErr := cmd.Run()
+	runErr := runChildProcess(cmd)
 	traceExit := 0
 	if runErr != nil {
 		var exitErr *exec.ExitError

@@ -37,7 +37,12 @@ var dispatchControlSessionProvider = newSessionProvider
 const maxControlQuarantineReasonMetadata = 512
 
 func sourceWorkflowCommandContext() (context.Context, context.CancelFunc) {
-	return signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	release := claimSigterm(sigtermEndChildren)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	return ctx, func() {
+		stop()
+		release()
+	}
 }
 
 // convoyDispatchSubcommands returns the dispatch-related subcommands to add to gc convoy.

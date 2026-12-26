@@ -26,6 +26,16 @@ type CityInfo struct {
 	Status          string   `json:"status,omitempty"`
 	Error           string   `json:"error,omitempty"`
 	PhasesCompleted []string `json:"phases_completed,omitempty"`
+	// StoreOutages are the stores of the city that bd doesn't answer for.
+	StoreOutages []StoreOutage `json:"store_outages,omitempty"`
+}
+
+// StoreOutage describes a store that bd has stopped answering for.
+type StoreOutage struct {
+	Store     string    `json:"store" doc:"Name of the rig, or city for the city's own store."`
+	Path      string    `json:"path" doc:"The store's folder."`
+	Since     time.Time `json:"since" doc:"Start of the first call without an answer."`
+	LastError string    `json:"last_error" doc:"One line about the last call without an answer."`
 }
 
 // CityResolver provides city lookup for the supervisor API router.

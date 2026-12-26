@@ -30,6 +30,44 @@
       "items": {
         "type": "string"
       }
+    },
+    "store_outages": {
+      "type": "array",
+      "description": "Stores that bd has stopped answering for, in any city.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "city",
+          "store",
+          "path",
+          "since",
+          "last_error"
+        ],
+        "properties": {
+          "city": {
+            "type": "string",
+            "description": "Name of the city."
+          },
+          "store": {
+            "type": "string",
+            "description": "Name of the rig, or city for the city's own store."
+          },
+          "path": {
+            "type": "string",
+            "description": "The store's folder."
+          },
+          "since": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Start of the first call without an answer."
+          },
+          "last_error": {
+            "type": "string",
+            "description": "One line about the last call without an answer."
+          }
+        }
+      }
     }
   },
   "additionalProperties": true

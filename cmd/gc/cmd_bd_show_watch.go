@@ -27,7 +27,12 @@ var bdShowWatchInterval = 2 * time.Second
 // bdShowWatchContext is canceled by Ctrl+C or SIGTERM. A var so tests can
 // stop a watch without signaling the test process.
 var bdShowWatchContext = func() (context.Context, context.CancelFunc) {
-	return signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	release := claimSigterm(sigtermEndChildren)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	return ctx, func() {
+		stop()
+		release()
+	}
 }
 
 // bdShowWatchHint and bdShowWatchStopped are bd's own watch-mode status lines,
@@ -247,7 +252,7 @@ func (r *bdWatchRunner) run(ctx context.Context, args []string, stdout, stderr i
 	scan := &headLimitedWriter{limit: bdStderrScanLimit}
 	cmd.Stderr = io.MultiWriter(stderr, scan)
 	start := time.Now()
-	err := cmd.Run()
+	err := runChildProcess(cmd)
 	exit := 0
 	if err != nil {
 		exit = -1
