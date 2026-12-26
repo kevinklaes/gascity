@@ -435,6 +435,14 @@ type workflowServeDrainResult struct {
 // call running for minutes, and a check that must precede each cycle's writes
 // cannot run once per call.
 func drainWorkflowServeWork(agentCfg config.Agent, cityPath, storePath, workQuery string, workEnv map[string]string, beforeCycle func(), stderr io.Writer) (workflowServeDrainResult, error) {
+	return drainWorkflowServeWorkWithWaits(agentCfg, cityPath, storePath, workQuery, workEnv, beforeCycle, checkWaits{}, stderr)
+}
+
+// drainWorkflowServeWorkWithWaits is drainWorkflowServeWork for a caller that
+// drains repeatedly. waits carries the checks that answered "not yet" from one
+// drain to the next; a bead whose next ask is not due is left out of the queue
+// before anything is opened for it.
+func drainWorkflowServeWorkWithWaits(agentCfg config.Agent, cityPath, storePath, workQuery string, workEnv map[string]string, beforeCycle func(), waits checkWaits, stderr io.Writer) (workflowServeDrainResult, error) {
 	result := workflowServeDrainResult{}
 	idlePolls := 0
 	for {
@@ -452,6 +460,9 @@ func drainWorkflowServeWork(agentCfg config.Agent, cityPath, storePath, workQuer
 				os.Getenv("GC_SESSION_ID"), os.Getenv("GC_TEMPLATE"), serveQuery, err)
 			return result, fmt.Errorf("querying control work for %s: %w", agentCfg.QualifiedName(), err)
 		}
+		// A queue of only waiting checks counts as empty and takes the idle
+		// exit below.
+		queue = waits.due(queue, workflowTraceNow())
 		if len(queue) == 0 {
 			if result.processedAny && idlePolls < workflowServeIdlePollAttempts {
 				idlePolls++
@@ -479,6 +490,17 @@ func drainWorkflowServeWork(agentCfg config.Agent, cityPath, storePath, workQuer
 			// `process-control ... skip reason=bead_not_open` line inside
 			// ProcessControl itself; see runtime.go.
 			if err := controlDispatcherServe(cityPath, storePath, beadID, io.Discard, stderr); err != nil {
+				// Tested before ErrControlPending, which it unwraps to: a
+				// waiting check must not set pendingAny, which would hold the
+				// loop at its 1s floor for as long as the check waits.
+				var notYet *dispatch.CheckNotYetError
+				if errors.As(err, &notYet) {
+					pendingCount++
+					wait := waits.record(notYet, workflowTraceNow())
+					workflowTracef("serve check-not-yet bead=%s iteration=%d waiting=%s asks=%d next_ask=%s stderr=%q",
+						notYet.BeadID, wait.iteration, wait.lastAsk.Sub(wait.since), wait.asks, checkNotYetInterval, notYet.Stderr)
+					continue
+				}
 				if errors.Is(err, dispatch.ErrControlPending) {
 					pendingCount++
 					result.pendingAny = true
@@ -505,6 +527,7 @@ func drainWorkflowServeWork(agentCfg config.Agent, cityPath, storePath, workQuer
 				}
 				return result, fmt.Errorf("processing control bead %s: %w", beadID, err)
 			}
+			delete(waits, beadID)
 			workflowTracef("serve processed bead=%s kind=%s", beadID, kind)
 			result.processedAny = true
 			processedThisCycle = true
@@ -547,10 +570,11 @@ func runWorkflowServeFollow(agentCfg config.Agent, cityPath, storePath, workQuer
 	// binding's engine; the controller's stand-down cannot fence it, so the
 	// drain re-checks it before each cycle writes through it (WI-5).
 	standDown := newWorkflowServeStandDownGuard(cityPath, stderr)
+	waits := checkWaits{}
 	idleSweeps := 0
 	var pendingWakeErr error
 	for {
-		drainResult, err := drainWorkflowServeWork(agentCfg, cityPath, storePath, workQuery, workEnv, standDown.tick, stderr)
+		drainResult, err := drainWorkflowServeWorkWithWaits(agentCfg, cityPath, storePath, workQuery, workEnv, standDown.tick, waits, stderr)
 		if err != nil {
 			// A transient work-query/store failure — most commonly the
 			// work-query timeout (hookWorkQueryTimeout) when the bead store is
