@@ -62,6 +62,14 @@ func (e *UnreapedChildrenError) Error() string {
 	return fmt.Sprintf("bd not started for %s: %d earlier calls timed out after their limit and have not exited", e.Store, e.Count)
 }
 
+// isStoreNotAnswering reports whether a call failed because its store doesn't
+// answer, as opposed to an answer that is an error.
+func isStoreNotAnswering(err error) bool {
+	var timeout *CommandTimeoutError
+	var unreaped *UnreapedChildrenError
+	return errors.As(err, &timeout) || errors.As(err, &unreaped)
+}
+
 // boundedExec runs commands so that the caller always gets control back a few
 // seconds after the context ends, whether or not the child can be reaped.
 type boundedExec struct {

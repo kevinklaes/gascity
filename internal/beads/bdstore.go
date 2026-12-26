@@ -2460,7 +2460,8 @@ func (s *BdStore) runBDTransientWriteOutputWhen(shouldRetry func(error) bool, ar
 // runBDTransientRead runs a read-only bd command, retrying on transient Dolt
 // connection errors (invalid connection, broken pipe, etc.). Reads are
 // idempotent so retry is unconditional on isBdAmbiguousWriteError, with no
-// stable-ID guard needed.
+// stable-ID guard needed. A read that ran into gc's own time limit is not
+// repeated: that would only keep the caller waiting for another limit.
 func (s *BdStore) runBDTransientRead(args ...string) ([]byte, error) {
 	var (
 		out []byte
@@ -2468,7 +2469,7 @@ func (s *BdStore) runBDTransientRead(args ...string) ([]byte, error) {
 	)
 	for attempt := 1; attempt <= bdTransientReadAttempts; attempt++ {
 		out, err = s.runner(s.dir, "bd", args...)
-		if err == nil || !isBdAmbiguousWriteError(err) || attempt == bdTransientReadAttempts {
+		if err == nil || isStoreNotAnswering(err) || !isBdAmbiguousWriteError(err) || attempt == bdTransientReadAttempts {
 			return out, err
 		}
 		time.Sleep(time.Duration(attempt) * 50 * time.Millisecond)
