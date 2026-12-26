@@ -445,6 +445,14 @@ const (
 	// payload names the store, the schemas and the command.
 	BeadsSchemaMigrationPending = "beads.schema.migration_pending"
 
+	// BeadsStoreSilent fires once when the supervisor announces that bd has
+	// stopped answering for one or more stores of a city.
+	BeadsStoreSilent = "beads.store.silent"
+
+	// BeadsStoreRecovered fires once when bd answers again for stores that
+	// beads.store.silent had announced.
+	BeadsStoreRecovered = "beads.store.recovered"
+
 	// BeadsStoreNativeStoodDown fires once per scope when a running controller
 	// stands a native beads store down to the bd CLI (gc v1.5.2 bridge, WI-5):
 	// bd moved to a newer release series, or the store's schema moved ahead of
@@ -537,6 +545,7 @@ var KnownEventTypes = []string{
 	EmergencySignaled, EmergencyAcked,
 	BeadsConditionalWritesDegraded, BeadsBlockedRecomputed,
 	BeadsSchemaMigrationPending,
+	BeadsStoreSilent, BeadsStoreRecovered,
 	StorageBindingConverged, StorageBindingGenesis,
 	StorageBindingUnconverged, StorageBindingUncheckable,
 	StorageBindingNotConfigured,

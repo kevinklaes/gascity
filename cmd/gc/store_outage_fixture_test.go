@@ -75,6 +75,31 @@ func newStubStoreCity(t *testing.T, calls, name string, rigs ...string) *stubSto
 	return c
 }
 
+// addLead gives the city a named session that is told about silent stores.
+func (c *stubStoreCity) addLead() {
+	c.t.Helper()
+	file, err := os.OpenFile(filepath.Join(c.path, "city.toml"), os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	defer file.Close() //nolint:errcheck // the write is checked
+	const lead = `
+[daemon]
+store_alert_to = "lead"
+
+[[agent]]
+name = "lead"
+start_command = "true"
+
+[[named_session]]
+template = "lead"
+mode = "on_demand"
+`
+	if _, err := file.WriteString(lead); err != nil {
+		c.t.Fatal(err)
+	}
+}
+
 func (c *stubStoreCity) rigPath(rig string) string {
 	return filepath.Join(filepath.Dir(c.path), "rigs", rig)
 }

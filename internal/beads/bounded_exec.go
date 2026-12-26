@@ -216,6 +216,11 @@ var resolvedStoreFolders = &storeFolderCache{
 	known:  make(map[string]string),
 }
 
+// ResolveStoreFolder returns the real folder behind a store's or a city's path,
+// as StoreOutage names it. It never waits long: on a drive that hangs it returns
+// the path itself.
+func ResolveStoreFolder(folder string) string { return resolvedStoreFolders.resolve(folder) }
+
 func (c *storeFolderCache) resolve(folder string) string {
 	folder = filepath.Clean(folder)
 	c.mu.Lock()

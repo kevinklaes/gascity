@@ -474,6 +474,12 @@ export type BeadsSchemaMigrationPendingPayload = {
     scope: string;
 };
 
+export type BeadsStoreSilencePayload = {
+    city: string;
+    duration_seconds?: number;
+    stores: Array<SilentStore> | null;
+};
+
 /**
  * Lifecycle state of a session binding.
  */
@@ -926,7 +932,7 @@ export type EventEmitRequest = {
     type: string;
 };
 
-export type EventPayload = AdapterEventPayload | BackendCredentialResolvedPayload | BeadClaimRejectedPayload | BeadClaimReleasedPayload | BeadDeadAssigneeReopenedPayload | BeadEventPayload | BeadWorktreeReapSkippedPayload | BeadWorktreeReapedPayload | BeadsSchemaMigrationPendingPayload | BlockedRecomputedPayload | BoundEventPayload | CityCreateSucceededPayload | CityLifecyclePayload | CityUnregisterSucceededPayload | ConditionalWritesDegradedPayload | ControlDispatcherScopeGapPayload | ControlRootSettleFailedPayload | ControlStalledPayload | ExecutionClaimWindowExpiredPayload | ExecutionStepStalledPayload | GroupCreatedEventPayload | HookClaimReclaimedStalePayload | InboundEventPayload | MailEventPayload | MoleculeResolvedPayload | NoPayload | OrderSkippedPayload | OrderSuppressedPayload | OutboundChannelMismatchPayload | OutboundEventPayload | ProjectIdentityStampedPayload | Record | RequestFailedPayload | RigCreateSucceededPayload | RigProvisionProgressPayload | RotatedPayload | SessionCreateSucceededPayload | SessionDemandClaimDivergencePayload | SessionDrainAckedWithAssignedWorkPayload | SessionLifecyclePayload | SessionMessageSucceededPayload | SessionPoolSlotRetiredAtDrainDeadlinePayload | SessionResetStalledPayload | SessionStrandedPayload | SessionSubmitSucceededPayload | SessionUnknownStatePayload | SessionWakeRefusedPayload | StorageBindingOutcomePayload | StoreDiskCriticalPayload | StoreDiskWarnPayload | StoreMaintenanceDonePayload | StoreMaintenanceFailedPayload | SupervisorFsPressureSkippedTickPayload | SupervisorRequestPayload | SupervisorShutdownPayload | SupervisorStartedPayload | UnboundEventPayload | WebhookReceivedPayload | WebhookRejectedPayload | WorkerOperationEventPayload;
+export type EventPayload = AdapterEventPayload | BackendCredentialResolvedPayload | BeadClaimRejectedPayload | BeadClaimReleasedPayload | BeadDeadAssigneeReopenedPayload | BeadEventPayload | BeadWorktreeReapSkippedPayload | BeadWorktreeReapedPayload | BeadsSchemaMigrationPendingPayload | BeadsStoreSilencePayload | BlockedRecomputedPayload | BoundEventPayload | CityCreateSucceededPayload | CityLifecyclePayload | CityUnregisterSucceededPayload | ConditionalWritesDegradedPayload | ControlDispatcherScopeGapPayload | ControlRootSettleFailedPayload | ControlStalledPayload | ExecutionClaimWindowExpiredPayload | ExecutionStepStalledPayload | GroupCreatedEventPayload | HookClaimReclaimedStalePayload | InboundEventPayload | MailEventPayload | MoleculeResolvedPayload | NoPayload | OrderSkippedPayload | OrderSuppressedPayload | OutboundChannelMismatchPayload | OutboundEventPayload | ProjectIdentityStampedPayload | Record | RequestFailedPayload | RigCreateSucceededPayload | RigProvisionProgressPayload | RotatedPayload | SessionCreateSucceededPayload | SessionDemandClaimDivergencePayload | SessionDrainAckedWithAssignedWorkPayload | SessionLifecyclePayload | SessionMessageSucceededPayload | SessionPoolSlotRetiredAtDrainDeadlinePayload | SessionResetStalledPayload | SessionStrandedPayload | SessionSubmitSucceededPayload | SessionUnknownStatePayload | SessionWakeRefusedPayload | StorageBindingOutcomePayload | StoreDiskCriticalPayload | StoreDiskWarnPayload | StoreMaintenanceDonePayload | StoreMaintenanceFailedPayload | SupervisorFsPressureSkippedTickPayload | SupervisorRequestPayload | SupervisorShutdownPayload | SupervisorStartedPayload | UnboundEventPayload | WebhookReceivedPayload | WebhookRejectedPayload | WorkerOperationEventPayload;
 
 export type EventRotateAnchor = {
     /**
@@ -4599,6 +4605,13 @@ export type SessionWakeRefusedPayload = {
     wake_request: string;
 };
 
+export type SilentStore = {
+    last_error: string;
+    name: string;
+    path: string;
+    since: string;
+};
+
 export type SlingBatchSummary = {
     /**
      * Container bead type, e.g. convoy.
@@ -5376,6 +5389,10 @@ export type TypedEventStreamEnvelope = ({
 } & TypedEventStreamEnvelopeBeadsConditionalWritesDegraded) | ({
     type: 'beads.schema.migration_pending';
 } & TypedEventStreamEnvelopeBeadsSchemaMigrationPending) | ({
+    type: 'beads.store.recovered';
+} & TypedEventStreamEnvelopeBeadsStoreRecovered) | ({
+    type: 'beads.store.silent';
+} & TypedEventStreamEnvelopeBeadsStoreSilent) | ({
     type: 'city.created';
 } & TypedEventStreamEnvelopeCityCreated) | ({
     type: 'city.resumed';
@@ -5790,6 +5807,42 @@ export type TypedEventStreamEnvelopeBeadsSchemaMigrationPending = {
     subject?: string;
     ts: string;
     type: 'beads.schema.migration_pending';
+    workflow?: WorkflowEventProjection;
+};
+
+/**
+ * TypedEventStreamEnvelope beads.store.recovered
+ */
+export type TypedEventStreamEnvelopeBeadsStoreRecovered = {
+    actor: string;
+    depends_on_step_ids?: Array<string>;
+    message?: string;
+    payload: BeadsStoreSilencePayload;
+    run_id?: string;
+    seq: number;
+    session_id?: string;
+    step_id?: string;
+    subject?: string;
+    ts: string;
+    type: 'beads.store.recovered';
+    workflow?: WorkflowEventProjection;
+};
+
+/**
+ * TypedEventStreamEnvelope beads.store.silent
+ */
+export type TypedEventStreamEnvelopeBeadsStoreSilent = {
+    actor: string;
+    depends_on_step_ids?: Array<string>;
+    message?: string;
+    payload: BeadsStoreSilencePayload;
+    run_id?: string;
+    seq: number;
+    session_id?: string;
+    step_id?: string;
+    subject?: string;
+    ts: string;
+    type: 'beads.store.silent';
     workflow?: WorkflowEventProjection;
 };
 
@@ -7463,6 +7516,10 @@ export type TypedTaggedEventStreamEnvelope = ({
 } & TypedTaggedEventStreamEnvelopeBeadsConditionalWritesDegraded) | ({
     type: 'beads.schema.migration_pending';
 } & TypedTaggedEventStreamEnvelopeBeadsSchemaMigrationPending) | ({
+    type: 'beads.store.recovered';
+} & TypedTaggedEventStreamEnvelopeBeadsStoreRecovered) | ({
+    type: 'beads.store.silent';
+} & TypedTaggedEventStreamEnvelopeBeadsStoreSilent) | ({
     type: 'city.created';
 } & TypedTaggedEventStreamEnvelopeCityCreated) | ({
     type: 'city.resumed';
@@ -7890,6 +7947,44 @@ export type TypedTaggedEventStreamEnvelopeBeadsSchemaMigrationPending = {
     subject?: string;
     ts: string;
     type: 'beads.schema.migration_pending';
+    workflow?: WorkflowEventProjection;
+};
+
+/**
+ * TypedTaggedEventStreamEnvelope beads.store.recovered
+ */
+export type TypedTaggedEventStreamEnvelopeBeadsStoreRecovered = {
+    actor: string;
+    city: string;
+    depends_on_step_ids?: Array<string>;
+    message?: string;
+    payload: BeadsStoreSilencePayload;
+    run_id?: string;
+    seq: number;
+    session_id?: string;
+    step_id?: string;
+    subject?: string;
+    ts: string;
+    type: 'beads.store.recovered';
+    workflow?: WorkflowEventProjection;
+};
+
+/**
+ * TypedTaggedEventStreamEnvelope beads.store.silent
+ */
+export type TypedTaggedEventStreamEnvelopeBeadsStoreSilent = {
+    actor: string;
+    city: string;
+    depends_on_step_ids?: Array<string>;
+    message?: string;
+    payload: BeadsStoreSilencePayload;
+    run_id?: string;
+    seq: number;
+    session_id?: string;
+    step_id?: string;
+    subject?: string;
+    ts: string;
+    type: 'beads.store.silent';
     workflow?: WorkflowEventProjection;
 };
 

@@ -1356,6 +1356,32 @@
         ],
         "type": "object"
       },
+      "BeadsStoreSilencePayload": {
+        "additionalProperties": false,
+        "properties": {
+          "city": {
+            "type": "string"
+          },
+          "duration_seconds": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "stores": {
+            "items": {
+              "$ref": "#/components/schemas/SilentStore"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "city",
+          "stores"
+        ],
+        "type": "object"
+      },
       "BindingStatus": {
         "description": "Lifecycle state of a session binding.",
         "enum": [
@@ -2656,6 +2682,9 @@
           },
           {
             "$ref": "#/components/schemas/BeadsSchemaMigrationPendingPayload"
+          },
+          {
+            "$ref": "#/components/schemas/BeadsStoreSilencePayload"
           },
           {
             "$ref": "#/components/schemas/BlockedRecomputedPayload"
@@ -11187,6 +11216,31 @@
         ],
         "type": "object"
       },
+      "SilentStore": {
+        "additionalProperties": false,
+        "properties": {
+          "last_error": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "since": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "path",
+          "since",
+          "last_error"
+        ],
+        "type": "object"
+      },
       "SlingBatchSummary": {
         "additionalProperties": false,
         "properties": {
@@ -12550,6 +12604,8 @@
             "beads.blocked.recomputed": "#/components/schemas/TypedEventStreamEnvelopeBeadsBlockedRecomputed",
             "beads.conditional_writes.degraded": "#/components/schemas/TypedEventStreamEnvelopeBeadsConditionalWritesDegraded",
             "beads.schema.migration_pending": "#/components/schemas/TypedEventStreamEnvelopeBeadsSchemaMigrationPending",
+            "beads.store.recovered": "#/components/schemas/TypedEventStreamEnvelopeBeadsStoreRecovered",
+            "beads.store.silent": "#/components/schemas/TypedEventStreamEnvelopeBeadsStoreSilent",
             "city.created": "#/components/schemas/TypedEventStreamEnvelopeCityCreated",
             "city.resumed": "#/components/schemas/TypedEventStreamEnvelopeCityResumed",
             "city.suspended": "#/components/schemas/TypedEventStreamEnvelopeCitySuspended",
@@ -12682,6 +12738,12 @@
           },
           {
             "$ref": "#/components/schemas/TypedEventStreamEnvelopeBeadsSchemaMigrationPending"
+          },
+          {
+            "$ref": "#/components/schemas/TypedEventStreamEnvelopeBeadsStoreRecovered"
+          },
+          {
+            "$ref": "#/components/schemas/TypedEventStreamEnvelopeBeadsStoreSilent"
           },
           {
             "$ref": "#/components/schemas/TypedEventStreamEnvelopeCityCreated"
@@ -13700,6 +13762,120 @@
         "title": "TypedEventStreamEnvelope beads.schema.migration_pending",
         "type": "object"
       },
+      "TypedEventStreamEnvelopeBeadsStoreRecovered": {
+        "additionalProperties": false,
+        "properties": {
+          "actor": {
+            "type": "string"
+          },
+          "depends_on_step_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "message": {
+            "type": "string"
+          },
+          "payload": {
+            "$ref": "#/components/schemas/BeadsStoreSilencePayload"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "seq": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "step_id": {
+            "type": "string"
+          },
+          "subject": {
+            "type": "string"
+          },
+          "ts": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "type": {
+            "const": "beads.store.recovered",
+            "type": "string"
+          },
+          "workflow": {
+            "$ref": "#/components/schemas/WorkflowEventProjection"
+          }
+        },
+        "required": [
+          "seq",
+          "type",
+          "ts",
+          "actor",
+          "payload"
+        ],
+        "title": "TypedEventStreamEnvelope beads.store.recovered",
+        "type": "object"
+      },
+      "TypedEventStreamEnvelopeBeadsStoreSilent": {
+        "additionalProperties": false,
+        "properties": {
+          "actor": {
+            "type": "string"
+          },
+          "depends_on_step_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "message": {
+            "type": "string"
+          },
+          "payload": {
+            "$ref": "#/components/schemas/BeadsStoreSilencePayload"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "seq": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "step_id": {
+            "type": "string"
+          },
+          "subject": {
+            "type": "string"
+          },
+          "ts": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "type": {
+            "const": "beads.store.silent",
+            "type": "string"
+          },
+          "workflow": {
+            "$ref": "#/components/schemas/WorkflowEventProjection"
+          }
+        },
+        "required": [
+          "seq",
+          "type",
+          "ts",
+          "actor",
+          "payload"
+        ],
+        "title": "TypedEventStreamEnvelope beads.store.silent",
+        "type": "object"
+      },
       "TypedEventStreamEnvelopeCityCreated": {
         "additionalProperties": false,
         "properties": {
@@ -14465,6 +14641,8 @@
                 "beads.conditional_writes.degraded",
                 "beads.blocked.recomputed",
                 "beads.schema.migration_pending",
+                "beads.store.silent",
+                "beads.store.recovered",
                 "storage.binding.converged",
                 "storage.binding.genesis",
                 "storage.binding.unconverged",
@@ -19008,6 +19186,8 @@
             "beads.blocked.recomputed": "#/components/schemas/TypedTaggedEventStreamEnvelopeBeadsBlockedRecomputed",
             "beads.conditional_writes.degraded": "#/components/schemas/TypedTaggedEventStreamEnvelopeBeadsConditionalWritesDegraded",
             "beads.schema.migration_pending": "#/components/schemas/TypedTaggedEventStreamEnvelopeBeadsSchemaMigrationPending",
+            "beads.store.recovered": "#/components/schemas/TypedTaggedEventStreamEnvelopeBeadsStoreRecovered",
+            "beads.store.silent": "#/components/schemas/TypedTaggedEventStreamEnvelopeBeadsStoreSilent",
             "city.created": "#/components/schemas/TypedTaggedEventStreamEnvelopeCityCreated",
             "city.resumed": "#/components/schemas/TypedTaggedEventStreamEnvelopeCityResumed",
             "city.suspended": "#/components/schemas/TypedTaggedEventStreamEnvelopeCitySuspended",
@@ -19140,6 +19320,12 @@
           },
           {
             "$ref": "#/components/schemas/TypedTaggedEventStreamEnvelopeBeadsSchemaMigrationPending"
+          },
+          {
+            "$ref": "#/components/schemas/TypedTaggedEventStreamEnvelopeBeadsStoreRecovered"
+          },
+          {
+            "$ref": "#/components/schemas/TypedTaggedEventStreamEnvelopeBeadsStoreSilent"
           },
           {
             "$ref": "#/components/schemas/TypedTaggedEventStreamEnvelopeCityCreated"
@@ -20210,6 +20396,128 @@
         "title": "TypedTaggedEventStreamEnvelope beads.schema.migration_pending",
         "type": "object"
       },
+      "TypedTaggedEventStreamEnvelopeBeadsStoreRecovered": {
+        "additionalProperties": false,
+        "properties": {
+          "actor": {
+            "type": "string"
+          },
+          "city": {
+            "type": "string"
+          },
+          "depends_on_step_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "message": {
+            "type": "string"
+          },
+          "payload": {
+            "$ref": "#/components/schemas/BeadsStoreSilencePayload"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "seq": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "step_id": {
+            "type": "string"
+          },
+          "subject": {
+            "type": "string"
+          },
+          "ts": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "type": {
+            "const": "beads.store.recovered",
+            "type": "string"
+          },
+          "workflow": {
+            "$ref": "#/components/schemas/WorkflowEventProjection"
+          }
+        },
+        "required": [
+          "seq",
+          "type",
+          "ts",
+          "actor",
+          "payload",
+          "city"
+        ],
+        "title": "TypedTaggedEventStreamEnvelope beads.store.recovered",
+        "type": "object"
+      },
+      "TypedTaggedEventStreamEnvelopeBeadsStoreSilent": {
+        "additionalProperties": false,
+        "properties": {
+          "actor": {
+            "type": "string"
+          },
+          "city": {
+            "type": "string"
+          },
+          "depends_on_step_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "message": {
+            "type": "string"
+          },
+          "payload": {
+            "$ref": "#/components/schemas/BeadsStoreSilencePayload"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "seq": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "step_id": {
+            "type": "string"
+          },
+          "subject": {
+            "type": "string"
+          },
+          "ts": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "type": {
+            "const": "beads.store.silent",
+            "type": "string"
+          },
+          "workflow": {
+            "$ref": "#/components/schemas/WorkflowEventProjection"
+          }
+        },
+        "required": [
+          "seq",
+          "type",
+          "ts",
+          "actor",
+          "payload",
+          "city"
+        ],
+        "title": "TypedTaggedEventStreamEnvelope beads.store.silent",
+        "type": "object"
+      },
       "TypedTaggedEventStreamEnvelopeCityCreated": {
         "additionalProperties": false,
         "properties": {
@@ -21022,6 +21330,8 @@
                 "beads.conditional_writes.degraded",
                 "beads.blocked.recomputed",
                 "beads.schema.migration_pending",
+                "beads.store.silent",
+                "beads.store.recovered",
                 "storage.binding.converged",
                 "storage.binding.genesis",
                 "storage.binding.unconverged",

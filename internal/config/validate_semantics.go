@@ -76,6 +76,13 @@ func ValidateSemantics(cfg *City, source string) []string {
 		}
 	}
 
+	// Check who is told about a store that has stopped answering.
+	if to := cfg.Daemon.StoreAlertTo; to != "" && FindNamedSession(cfg, to) == nil {
+		warnings = append(warnings, fmt.Sprintf(
+			"%s: [daemon] store_alert_to %q is not a configured named session; nobody is told when a store stops answering",
+			source, to))
+	}
+
 	// Check overlapping idle lifecycle controls.
 	for _, a := range cfg.Agents {
 		if a.IdleTimeout != "" && a.SleepAfterIdle != "" {

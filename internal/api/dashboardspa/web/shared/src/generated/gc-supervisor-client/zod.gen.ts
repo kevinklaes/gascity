@@ -2806,6 +2806,19 @@ export const zSessionWakeRefusedPayload = z.object({
     wake_request: z.string()
 });
 
+export const zSilentStore = z.object({
+    last_error: z.string(),
+    name: z.string(),
+    path: z.string(),
+    since: z.iso.datetime()
+});
+
+export const zBeadsStoreSilencePayload = z.object({
+    city: z.string(),
+    duration_seconds: z.coerce.bigint().min(BigInt('-9223372036854775808'), { error: 'Invalid value: Expected int64 to be >= -9223372036854775808' }).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' }).optional(),
+    stores: z.array(zSilentStore).nullable()
+});
+
 export const zSlingChildFailure = z.object({
     bead_id: z.string(),
     reason: z.string()
@@ -3369,6 +3382,7 @@ export const zEventPayload = z.union([
     zBeadWorktreeReapSkippedPayload,
     zBeadWorktreeReapedPayload,
     zBeadsSchemaMigrationPendingPayload,
+    zBeadsStoreSilencePayload,
     zBlockedRecomputedPayload,
     zBoundEventPayload,
     zCityCreateSucceededPayload,
@@ -3743,6 +3757,42 @@ export const zTypedEventStreamEnvelopeBeadsSchemaMigrationPending = z.object({
     subject: z.string().optional(),
     ts: z.iso.datetime(),
     type: z.literal('beads.schema.migration_pending'),
+    workflow: zWorkflowEventProjection.optional()
+});
+
+/**
+ * TypedEventStreamEnvelope beads.store.recovered
+ */
+export const zTypedEventStreamEnvelopeBeadsStoreRecovered = z.object({
+    actor: z.string(),
+    depends_on_step_ids: z.array(z.string()).optional(),
+    message: z.string().optional(),
+    payload: zBeadsStoreSilencePayload,
+    run_id: z.string().optional(),
+    seq: z.coerce.bigint().gte(BigInt(0)).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' }),
+    session_id: z.string().optional(),
+    step_id: z.string().optional(),
+    subject: z.string().optional(),
+    ts: z.iso.datetime(),
+    type: z.literal('beads.store.recovered'),
+    workflow: zWorkflowEventProjection.optional()
+});
+
+/**
+ * TypedEventStreamEnvelope beads.store.silent
+ */
+export const zTypedEventStreamEnvelopeBeadsStoreSilent = z.object({
+    actor: z.string(),
+    depends_on_step_ids: z.array(z.string()).optional(),
+    message: z.string().optional(),
+    payload: zBeadsStoreSilencePayload,
+    run_id: z.string().optional(),
+    seq: z.coerce.bigint().gte(BigInt(0)).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' }),
+    session_id: z.string().optional(),
+    step_id: z.string().optional(),
+    subject: z.string().optional(),
+    ts: z.iso.datetime(),
+    type: z.literal('beads.store.silent'),
     workflow: zWorkflowEventProjection.optional()
 });
 
@@ -5403,6 +5453,8 @@ export const zTypedEventStreamEnvelope = z.discriminatedUnion('type', [
     zTypedEventStreamEnvelopeBeadsBlockedRecomputed.extend({ type: z.literal('beads.blocked.recomputed') }),
     zTypedEventStreamEnvelopeBeadsConditionalWritesDegraded.extend({ type: z.literal('beads.conditional_writes.degraded') }),
     zTypedEventStreamEnvelopeBeadsSchemaMigrationPending.extend({ type: z.literal('beads.schema.migration_pending') }),
+    zTypedEventStreamEnvelopeBeadsStoreRecovered.extend({ type: z.literal('beads.store.recovered') }),
+    zTypedEventStreamEnvelopeBeadsStoreSilent.extend({ type: z.literal('beads.store.silent') }),
     zTypedEventStreamEnvelopeCityCreated.extend({ type: z.literal('city.created') }),
     zTypedEventStreamEnvelopeCityResumed.extend({ type: z.literal('city.resumed') }),
     zTypedEventStreamEnvelopeCitySuspended.extend({ type: z.literal('city.suspended') }),
@@ -5748,6 +5800,44 @@ export const zTypedTaggedEventStreamEnvelopeBeadsSchemaMigrationPending = z.obje
     subject: z.string().optional(),
     ts: z.iso.datetime(),
     type: z.literal('beads.schema.migration_pending'),
+    workflow: zWorkflowEventProjection.optional()
+});
+
+/**
+ * TypedTaggedEventStreamEnvelope beads.store.recovered
+ */
+export const zTypedTaggedEventStreamEnvelopeBeadsStoreRecovered = z.object({
+    actor: z.string(),
+    city: z.string(),
+    depends_on_step_ids: z.array(z.string()).optional(),
+    message: z.string().optional(),
+    payload: zBeadsStoreSilencePayload,
+    run_id: z.string().optional(),
+    seq: z.coerce.bigint().gte(BigInt(0)).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' }),
+    session_id: z.string().optional(),
+    step_id: z.string().optional(),
+    subject: z.string().optional(),
+    ts: z.iso.datetime(),
+    type: z.literal('beads.store.recovered'),
+    workflow: zWorkflowEventProjection.optional()
+});
+
+/**
+ * TypedTaggedEventStreamEnvelope beads.store.silent
+ */
+export const zTypedTaggedEventStreamEnvelopeBeadsStoreSilent = z.object({
+    actor: z.string(),
+    city: z.string(),
+    depends_on_step_ids: z.array(z.string()).optional(),
+    message: z.string().optional(),
+    payload: zBeadsStoreSilencePayload,
+    run_id: z.string().optional(),
+    seq: z.coerce.bigint().gte(BigInt(0)).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' }),
+    session_id: z.string().optional(),
+    step_id: z.string().optional(),
+    subject: z.string().optional(),
+    ts: z.iso.datetime(),
+    type: z.literal('beads.store.silent'),
     workflow: zWorkflowEventProjection.optional()
 });
 
@@ -7499,6 +7589,8 @@ export const zTypedTaggedEventStreamEnvelope = z.discriminatedUnion('type', [
     zTypedTaggedEventStreamEnvelopeBeadsBlockedRecomputed.extend({ type: z.literal('beads.blocked.recomputed') }),
     zTypedTaggedEventStreamEnvelopeBeadsConditionalWritesDegraded.extend({ type: z.literal('beads.conditional_writes.degraded') }),
     zTypedTaggedEventStreamEnvelopeBeadsSchemaMigrationPending.extend({ type: z.literal('beads.schema.migration_pending') }),
+    zTypedTaggedEventStreamEnvelopeBeadsStoreRecovered.extend({ type: z.literal('beads.store.recovered') }),
+    zTypedTaggedEventStreamEnvelopeBeadsStoreSilent.extend({ type: z.literal('beads.store.silent') }),
     zTypedTaggedEventStreamEnvelopeCityCreated.extend({ type: z.literal('city.created') }),
     zTypedTaggedEventStreamEnvelopeCityResumed.extend({ type: z.literal('city.resumed') }),
     zTypedTaggedEventStreamEnvelopeCitySuspended.extend({ type: z.literal('city.suspended') }),

@@ -1668,7 +1668,8 @@ func runSupervisor(stdout, stderr io.Writer) int {
 	}
 
 	// The first city that starts may already have a store that doesn't answer.
-	defer beads.DefaultStoreWatch().Enable()()
+	stopStoreAlerts := startStoreAlerts(ctx, reg, registry, stderr)
+	defer stopStoreAlerts()
 
 	// Initial reconcile.
 	safeReconcile()

@@ -1352,6 +1352,13 @@ type BeadsSchemaMigrationPendingPayload struct {
 	Scope        string `json:"scope"`
 }
 
+// BeadsStoreSilencePayload defines model for BeadsStoreSilencePayload.
+type BeadsStoreSilencePayload struct {
+	City            string         `json:"city"`
+	DurationSeconds *int64         `json:"duration_seconds,omitempty"`
+	Stores          *[]SilentStore `json:"stores"`
+}
+
 // BindingStatus Lifecycle state of a session binding.
 type BindingStatus string
 
@@ -4837,6 +4844,14 @@ type SessionWakeRefusedPayload struct {
 	WakeRequest string `json:"wake_request"`
 }
 
+// SilentStore defines model for SilentStore.
+type SilentStore struct {
+	LastError string    `json:"last_error"`
+	Name      string    `json:"name"`
+	Path      string    `json:"path"`
+	Since     time.Time `json:"since"`
+}
+
 // SlingBatchSummary defines model for SlingBatchSummary.
 type SlingBatchSummary struct {
 	// ContainerType Container bead type, e.g. convoy.
@@ -5663,6 +5678,38 @@ type TypedEventStreamEnvelopeBeadsSchemaMigrationPending struct {
 	Ts               time.Time                          `json:"ts"`
 	Type             string                             `json:"type"`
 	Workflow         *WorkflowEventProjection           `json:"workflow,omitempty"`
+}
+
+// TypedEventStreamEnvelopeBeadsStoreRecovered defines model for TypedEventStreamEnvelopeBeadsStoreRecovered.
+type TypedEventStreamEnvelopeBeadsStoreRecovered struct {
+	Actor            string                   `json:"actor"`
+	DependsOnStepIds *[]string                `json:"depends_on_step_ids,omitempty"`
+	Message          *string                  `json:"message,omitempty"`
+	Payload          BeadsStoreSilencePayload `json:"payload"`
+	RunId            *string                  `json:"run_id,omitempty"`
+	Seq              int64                    `json:"seq"`
+	SessionId        *string                  `json:"session_id,omitempty"`
+	StepId           *string                  `json:"step_id,omitempty"`
+	Subject          *string                  `json:"subject,omitempty"`
+	Ts               time.Time                `json:"ts"`
+	Type             string                   `json:"type"`
+	Workflow         *WorkflowEventProjection `json:"workflow,omitempty"`
+}
+
+// TypedEventStreamEnvelopeBeadsStoreSilent defines model for TypedEventStreamEnvelopeBeadsStoreSilent.
+type TypedEventStreamEnvelopeBeadsStoreSilent struct {
+	Actor            string                   `json:"actor"`
+	DependsOnStepIds *[]string                `json:"depends_on_step_ids,omitempty"`
+	Message          *string                  `json:"message,omitempty"`
+	Payload          BeadsStoreSilencePayload `json:"payload"`
+	RunId            *string                  `json:"run_id,omitempty"`
+	Seq              int64                    `json:"seq"`
+	SessionId        *string                  `json:"session_id,omitempty"`
+	StepId           *string                  `json:"step_id,omitempty"`
+	Subject          *string                  `json:"subject,omitempty"`
+	Ts               time.Time                `json:"ts"`
+	Type             string                   `json:"type"`
+	Workflow         *WorkflowEventProjection `json:"workflow,omitempty"`
 }
 
 // TypedEventStreamEnvelopeCityCreated defines model for TypedEventStreamEnvelopeCityCreated.
@@ -7345,6 +7392,40 @@ type TypedTaggedEventStreamEnvelopeBeadsSchemaMigrationPending struct {
 	Ts               time.Time                          `json:"ts"`
 	Type             string                             `json:"type"`
 	Workflow         *WorkflowEventProjection           `json:"workflow,omitempty"`
+}
+
+// TypedTaggedEventStreamEnvelopeBeadsStoreRecovered defines model for TypedTaggedEventStreamEnvelopeBeadsStoreRecovered.
+type TypedTaggedEventStreamEnvelopeBeadsStoreRecovered struct {
+	Actor            string                   `json:"actor"`
+	City             string                   `json:"city"`
+	DependsOnStepIds *[]string                `json:"depends_on_step_ids,omitempty"`
+	Message          *string                  `json:"message,omitempty"`
+	Payload          BeadsStoreSilencePayload `json:"payload"`
+	RunId            *string                  `json:"run_id,omitempty"`
+	Seq              int64                    `json:"seq"`
+	SessionId        *string                  `json:"session_id,omitempty"`
+	StepId           *string                  `json:"step_id,omitempty"`
+	Subject          *string                  `json:"subject,omitempty"`
+	Ts               time.Time                `json:"ts"`
+	Type             string                   `json:"type"`
+	Workflow         *WorkflowEventProjection `json:"workflow,omitempty"`
+}
+
+// TypedTaggedEventStreamEnvelopeBeadsStoreSilent defines model for TypedTaggedEventStreamEnvelopeBeadsStoreSilent.
+type TypedTaggedEventStreamEnvelopeBeadsStoreSilent struct {
+	Actor            string                   `json:"actor"`
+	City             string                   `json:"city"`
+	DependsOnStepIds *[]string                `json:"depends_on_step_ids,omitempty"`
+	Message          *string                  `json:"message,omitempty"`
+	Payload          BeadsStoreSilencePayload `json:"payload"`
+	RunId            *string                  `json:"run_id,omitempty"`
+	Seq              int64                    `json:"seq"`
+	SessionId        *string                  `json:"session_id,omitempty"`
+	StepId           *string                  `json:"step_id,omitempty"`
+	Subject          *string                  `json:"subject,omitempty"`
+	Ts               time.Time                `json:"ts"`
+	Type             string                   `json:"type"`
+	Workflow         *WorkflowEventProjection `json:"workflow,omitempty"`
 }
 
 // TypedTaggedEventStreamEnvelopeCityCreated defines model for TypedTaggedEventStreamEnvelopeCityCreated.
@@ -10699,6 +10780,32 @@ func (t *EventPayload) FromBeadsSchemaMigrationPendingPayload(v BeadsSchemaMigra
 
 // MergeBeadsSchemaMigrationPendingPayload performs a merge with any union data inside the EventPayload, using the provided BeadsSchemaMigrationPendingPayload
 func (t *EventPayload) MergeBeadsSchemaMigrationPendingPayload(v BeadsSchemaMigrationPendingPayload) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+// AsBeadsStoreSilencePayload returns the union data inside the EventPayload as a BeadsStoreSilencePayload
+func (t EventPayload) AsBeadsStoreSilencePayload() (BeadsStoreSilencePayload, error) {
+	var body BeadsStoreSilencePayload
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromBeadsStoreSilencePayload overwrites any union data inside the EventPayload as the provided BeadsStoreSilencePayload
+func (t *EventPayload) FromBeadsStoreSilencePayload(v BeadsStoreSilencePayload) error {
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeBeadsStoreSilencePayload performs a merge with any union data inside the EventPayload, using the provided BeadsStoreSilencePayload
+func (t *EventPayload) MergeBeadsStoreSilencePayload(v BeadsStoreSilencePayload) error {
 	b, err := json.Marshal(v)
 	if err != nil {
 		return err
@@ -14074,6 +14181,62 @@ func (t *TypedEventStreamEnvelope) MergeTypedEventStreamEnvelopeBeadsSchemaMigra
 	return err
 }
 
+// AsTypedEventStreamEnvelopeBeadsStoreRecovered returns the union data inside the TypedEventStreamEnvelope as a TypedEventStreamEnvelopeBeadsStoreRecovered
+func (t TypedEventStreamEnvelope) AsTypedEventStreamEnvelopeBeadsStoreRecovered() (TypedEventStreamEnvelopeBeadsStoreRecovered, error) {
+	var body TypedEventStreamEnvelopeBeadsStoreRecovered
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromTypedEventStreamEnvelopeBeadsStoreRecovered overwrites any union data inside the TypedEventStreamEnvelope as the provided TypedEventStreamEnvelopeBeadsStoreRecovered
+func (t *TypedEventStreamEnvelope) FromTypedEventStreamEnvelopeBeadsStoreRecovered(v TypedEventStreamEnvelopeBeadsStoreRecovered) error {
+	v.Type = "beads.store.recovered"
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeTypedEventStreamEnvelopeBeadsStoreRecovered performs a merge with any union data inside the TypedEventStreamEnvelope, using the provided TypedEventStreamEnvelopeBeadsStoreRecovered
+func (t *TypedEventStreamEnvelope) MergeTypedEventStreamEnvelopeBeadsStoreRecovered(v TypedEventStreamEnvelopeBeadsStoreRecovered) error {
+	v.Type = "beads.store.recovered"
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+// AsTypedEventStreamEnvelopeBeadsStoreSilent returns the union data inside the TypedEventStreamEnvelope as a TypedEventStreamEnvelopeBeadsStoreSilent
+func (t TypedEventStreamEnvelope) AsTypedEventStreamEnvelopeBeadsStoreSilent() (TypedEventStreamEnvelopeBeadsStoreSilent, error) {
+	var body TypedEventStreamEnvelopeBeadsStoreSilent
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromTypedEventStreamEnvelopeBeadsStoreSilent overwrites any union data inside the TypedEventStreamEnvelope as the provided TypedEventStreamEnvelopeBeadsStoreSilent
+func (t *TypedEventStreamEnvelope) FromTypedEventStreamEnvelopeBeadsStoreSilent(v TypedEventStreamEnvelopeBeadsStoreSilent) error {
+	v.Type = "beads.store.silent"
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeTypedEventStreamEnvelopeBeadsStoreSilent performs a merge with any union data inside the TypedEventStreamEnvelope, using the provided TypedEventStreamEnvelopeBeadsStoreSilent
+func (t *TypedEventStreamEnvelope) MergeTypedEventStreamEnvelopeBeadsStoreSilent(v TypedEventStreamEnvelopeBeadsStoreSilent) error {
+	v.Type = "beads.store.silent"
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
 // AsTypedEventStreamEnvelopeCityCreated returns the union data inside the TypedEventStreamEnvelope as a TypedEventStreamEnvelopeCityCreated
 func (t TypedEventStreamEnvelope) AsTypedEventStreamEnvelopeCityCreated() (TypedEventStreamEnvelopeCityCreated, error) {
 	var body TypedEventStreamEnvelopeCityCreated
@@ -16664,6 +16827,10 @@ func (t TypedEventStreamEnvelope) ValueByDiscriminator() (interface{}, error) {
 		return t.AsTypedEventStreamEnvelopeBeadsConditionalWritesDegraded()
 	case "beads.schema.migration_pending":
 		return t.AsTypedEventStreamEnvelopeBeadsSchemaMigrationPending()
+	case "beads.store.recovered":
+		return t.AsTypedEventStreamEnvelopeBeadsStoreRecovered()
+	case "beads.store.silent":
+		return t.AsTypedEventStreamEnvelopeBeadsStoreSilent()
 	case "city.created":
 		return t.AsTypedEventStreamEnvelopeCityCreated()
 	case "city.resumed":
@@ -17213,6 +17380,62 @@ func (t *TypedTaggedEventStreamEnvelope) FromTypedTaggedEventStreamEnvelopeBeads
 // MergeTypedTaggedEventStreamEnvelopeBeadsSchemaMigrationPending performs a merge with any union data inside the TypedTaggedEventStreamEnvelope, using the provided TypedTaggedEventStreamEnvelopeBeadsSchemaMigrationPending
 func (t *TypedTaggedEventStreamEnvelope) MergeTypedTaggedEventStreamEnvelopeBeadsSchemaMigrationPending(v TypedTaggedEventStreamEnvelopeBeadsSchemaMigrationPending) error {
 	v.Type = "beads.schema.migration_pending"
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+// AsTypedTaggedEventStreamEnvelopeBeadsStoreRecovered returns the union data inside the TypedTaggedEventStreamEnvelope as a TypedTaggedEventStreamEnvelopeBeadsStoreRecovered
+func (t TypedTaggedEventStreamEnvelope) AsTypedTaggedEventStreamEnvelopeBeadsStoreRecovered() (TypedTaggedEventStreamEnvelopeBeadsStoreRecovered, error) {
+	var body TypedTaggedEventStreamEnvelopeBeadsStoreRecovered
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromTypedTaggedEventStreamEnvelopeBeadsStoreRecovered overwrites any union data inside the TypedTaggedEventStreamEnvelope as the provided TypedTaggedEventStreamEnvelopeBeadsStoreRecovered
+func (t *TypedTaggedEventStreamEnvelope) FromTypedTaggedEventStreamEnvelopeBeadsStoreRecovered(v TypedTaggedEventStreamEnvelopeBeadsStoreRecovered) error {
+	v.Type = "beads.store.recovered"
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeTypedTaggedEventStreamEnvelopeBeadsStoreRecovered performs a merge with any union data inside the TypedTaggedEventStreamEnvelope, using the provided TypedTaggedEventStreamEnvelopeBeadsStoreRecovered
+func (t *TypedTaggedEventStreamEnvelope) MergeTypedTaggedEventStreamEnvelopeBeadsStoreRecovered(v TypedTaggedEventStreamEnvelopeBeadsStoreRecovered) error {
+	v.Type = "beads.store.recovered"
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+// AsTypedTaggedEventStreamEnvelopeBeadsStoreSilent returns the union data inside the TypedTaggedEventStreamEnvelope as a TypedTaggedEventStreamEnvelopeBeadsStoreSilent
+func (t TypedTaggedEventStreamEnvelope) AsTypedTaggedEventStreamEnvelopeBeadsStoreSilent() (TypedTaggedEventStreamEnvelopeBeadsStoreSilent, error) {
+	var body TypedTaggedEventStreamEnvelopeBeadsStoreSilent
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromTypedTaggedEventStreamEnvelopeBeadsStoreSilent overwrites any union data inside the TypedTaggedEventStreamEnvelope as the provided TypedTaggedEventStreamEnvelopeBeadsStoreSilent
+func (t *TypedTaggedEventStreamEnvelope) FromTypedTaggedEventStreamEnvelopeBeadsStoreSilent(v TypedTaggedEventStreamEnvelopeBeadsStoreSilent) error {
+	v.Type = "beads.store.silent"
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeTypedTaggedEventStreamEnvelopeBeadsStoreSilent performs a merge with any union data inside the TypedTaggedEventStreamEnvelope, using the provided TypedTaggedEventStreamEnvelopeBeadsStoreSilent
+func (t *TypedTaggedEventStreamEnvelope) MergeTypedTaggedEventStreamEnvelopeBeadsStoreSilent(v TypedTaggedEventStreamEnvelopeBeadsStoreSilent) error {
+	v.Type = "beads.store.silent"
 	b, err := json.Marshal(v)
 	if err != nil {
 		return err
@@ -19813,6 +20036,10 @@ func (t TypedTaggedEventStreamEnvelope) ValueByDiscriminator() (interface{}, err
 		return t.AsTypedTaggedEventStreamEnvelopeBeadsConditionalWritesDegraded()
 	case "beads.schema.migration_pending":
 		return t.AsTypedTaggedEventStreamEnvelopeBeadsSchemaMigrationPending()
+	case "beads.store.recovered":
+		return t.AsTypedTaggedEventStreamEnvelopeBeadsStoreRecovered()
+	case "beads.store.silent":
+		return t.AsTypedTaggedEventStreamEnvelopeBeadsStoreSilent()
 	case "city.created":
 		return t.AsTypedTaggedEventStreamEnvelopeCityCreated()
 	case "city.resumed":

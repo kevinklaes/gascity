@@ -44,11 +44,7 @@ func silentStores(watch *beads.StoreWatch) string {
 		if !outage.Refused {
 			continue
 		}
-		name := outage.Rig
-		if name == "" {
-			name = "city"
-		}
-		out = append(out, name)
+		out = append(out, storeOutageName(outage))
 	}
 	return strings.Join(out, ",")
 }

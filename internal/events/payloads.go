@@ -1,6 +1,9 @@
 package events
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"time"
+)
 
 // Domain payload types shared across packages. Payloads specific to one
 // package live with their emitter (see internal/api/event_payloads.go and
@@ -113,6 +116,8 @@ func init() {
 	RegisterPayload(HookClaimReclaimedStale, HookClaimReclaimedStalePayload{})
 	RegisterPayload(BeadsBlockedRecomputed, BlockedRecomputedPayload{})
 	RegisterPayload(BeadsSchemaMigrationPending, BeadsSchemaMigrationPendingPayload{})
+	RegisterPayload(BeadsStoreSilent, BeadsStoreSilencePayload{})
+	RegisterPayload(BeadsStoreRecovered, BeadsStoreSilencePayload{})
 }
 
 // StoreDiskWarnPayload is the typed payload for gc.store.disk_warn events.
@@ -280,3 +285,30 @@ type BeadsSchemaMigrationPendingPayload struct {
 
 // IsEventPayload marks BeadsSchemaMigrationPendingPayload as an events.Payload variant.
 func (BeadsSchemaMigrationPendingPayload) IsEventPayload() {}
+
+// BeadsStoreSilencePayload is the typed payload for beads.store.silent and
+// beads.store.recovered events.
+type BeadsStoreSilencePayload struct {
+	// City is the city's name.
+	City string `json:"city"`
+	// Stores are the stores that share the announcement.
+	Stores []SilentStore `json:"stores"`
+	// DurationSeconds is how long the stores were silent. It is left out while
+	// they still are.
+	DurationSeconds int64 `json:"duration_seconds,omitempty"`
+}
+
+// SilentStore is one store that bd doesn't answer for, or didn't.
+type SilentStore struct {
+	// Name is the rig's name, or "city" for the city's own store.
+	Name string `json:"name"`
+	// Path is the store's folder.
+	Path string `json:"path"`
+	// Since is the start of the first call without an answer.
+	Since time.Time `json:"since"`
+	// LastError is one line about the last call without an answer.
+	LastError string `json:"last_error"`
+}
+
+// IsEventPayload marks BeadsStoreSilencePayload as an events.Payload variant.
+func (BeadsStoreSilencePayload) IsEventPayload() {}
