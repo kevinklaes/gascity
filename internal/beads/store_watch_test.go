@@ -83,11 +83,19 @@ func (f *watchFixture) only() StoreOutage {
 
 func (f *watchFixture) eventually(what string, ok func() bool) {
 	f.t.Helper()
-	for deadline := time.Now().Add(5 * time.Second); !ok(); time.Sleep(time.Millisecond) {
+	if !pollUntil(5*time.Second, ok) {
+		f.t.Fatalf("timed out waiting for: %s", what)
+	}
+}
+
+// pollUntil reports whether ok became true in time.
+func pollUntil(limit time.Duration, ok func() bool) bool {
+	for deadline := time.Now().Add(limit); !ok(); time.Sleep(time.Millisecond) {
 		if time.Now().After(deadline) {
-			f.t.Fatalf("timed out waiting for: %s", what)
+			return false
 		}
 	}
+	return true
 }
 
 func TestStoreWatchCountsCallsWithoutAnswer(t *testing.T) {
@@ -380,10 +388,8 @@ func TestStoreWatchRunnerRefusesAndRecovers(t *testing.T) {
 	if err := os.Remove(hang); err != nil {
 		t.Fatal(err)
 	}
-	for deadline := time.Now().Add(10 * time.Second); len(w.Outages()) != 0; time.Sleep(10 * time.Millisecond) {
-		if time.Now().After(deadline) {
-			t.Fatal("the trial calls didn't notice the recovery")
-		}
+	if !pollUntil(10*time.Second, func() bool { return len(w.Outages()) == 0 }) {
+		t.Fatal("the trial calls didn't notice the recovery")
 	}
 	if out, err := run(dir, "bd", "ready"); err != nil || strings.TrimSpace(string(out)) != "[]" {
 		t.Fatalf("call after recovery = %q, %v", out, err)

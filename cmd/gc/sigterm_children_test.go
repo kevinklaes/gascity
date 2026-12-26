@@ -65,13 +65,8 @@ func requireNoBdLeft(t *testing.T, pidFile string) {
 		t.Fatal("bd was never started")
 	}
 	for _, pid := range pids {
-		deadline := time.Now().Add(3 * time.Second)
-		for !errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) {
-			if time.Now().After(deadline) {
-				t.Errorf("bd %d outlived the gc that started it", pid)
-				break
-			}
-			time.Sleep(10 * time.Millisecond)
+		if !pollUntil(3*time.Second, func() bool { return errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) }) {
+			t.Errorf("bd %d outlived the gc that started it", pid)
 		}
 	}
 }

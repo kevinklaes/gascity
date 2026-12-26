@@ -76,6 +76,9 @@ func (f *alertFixture) call(rig string, answered bool) {
 	f.watch.ReportProviderScript(context.Background(), ctx, environ, time.Now(), "start", 2*time.Minute, answered)
 }
 
+// settle gives a message that must not be sent the time of ten retries.
+func (f *alertFixture) settle() { time.Sleep(10 * f.retryInterval) }
+
 func (f *alertFixture) nudges() []string {
 	var out []string
 	for _, call := range f.sp.SnapshotCalls() {
@@ -135,7 +138,7 @@ func TestStoreAlertOncePerOutage(t *testing.T) {
 	f.pass(5 * time.Minute)
 	f.check(f.ctx)
 	waitFor(t, "the message of the second outage", func() bool { return len(f.nudges()) == 3 })
-	time.Sleep(5 * f.retryInterval)
+	f.settle()
 	if got := f.nudges(); len(got) != 3 || !strings.Contains(got[2], " for alpha: one. ") {
 		t.Fatalf("messages = %q", got)
 	}
@@ -160,7 +163,7 @@ func TestStoreAlertNeedsTwoCallsAndAnswersAreSilent(t *testing.T) {
 	f.check(f.ctx)
 	f.call("", true)
 	f.check(f.ctx)
-	time.Sleep(5 * f.retryInterval)
+	f.settle()
 	if got := f.nudges(); len(got) != 0 || f.log.String() != "" {
 		t.Fatalf("one slow call was announced: %q %s", got, f.log.String())
 	}
@@ -175,7 +178,7 @@ func TestStoreAlertForgetsDroppedCity(t *testing.T) {
 	waitFor(t, "the message", func() bool { return len(f.nudges()) == 1 })
 	f.watch.DropCity(f.city)
 	f.check(f.ctx)
-	time.Sleep(5 * f.retryInterval)
+	f.settle()
 	if got := f.nudges(); len(got) != 1 {
 		t.Fatalf("messages after the city was stopped = %q", got)
 	}
@@ -209,7 +212,7 @@ func TestStoreAlertIsRetried(t *testing.T) {
 			f.pass(5 * time.Minute)
 			f.check(f.ctx)
 			waitFor(t, "the failure to be logged", func() bool { return strings.Contains(f.log.String(), "not delivered") })
-			time.Sleep(10 * f.retryInterval)
+			f.settle()
 			if got := strings.Count(f.log.String(), "not delivered"); got != 1 {
 				t.Fatalf("failure logged %d times, want once:\n%s", got, f.log.String())
 			}
@@ -218,7 +221,7 @@ func TestStoreAlertIsRetried(t *testing.T) {
 			}
 			repair()
 			waitFor(t, "the retry", func() bool { return len(f.nudges()) == 1 })
-			time.Sleep(5 * f.retryInterval)
+			f.settle()
 			if got := f.nudges(); len(got) != 1 {
 				t.Fatalf("messages = %q, want one", got)
 			}
@@ -267,13 +270,13 @@ func TestStoreAlertSlowSendIsNotRepeated(t *testing.T) {
 	f.pass(5 * time.Minute)
 	f.check(f.ctx)
 	<-slow.begun
-	time.Sleep(10 * f.retryInterval)
+	f.settle()
 	if got := len(slow.begun); got != 0 {
 		t.Fatalf("%d more sends while the first is still running", got)
 	}
 	close(slow.release)
 	waitFor(t, "the late delivery", func() bool { return len(f.nudges()) == 1 })
-	time.Sleep(5 * f.retryInterval)
+	f.settle()
 	if got := f.nudges(); len(got) != 1 {
 		t.Fatalf("messages = %q, want one", got)
 	}
@@ -287,7 +290,7 @@ func TestStoreAlertWithoutRecipient(t *testing.T) {
 	f.pass(5 * time.Minute)
 	f.check(f.ctx)
 	waitFor(t, "the event", func() bool { return len(f.events()) == 1 })
-	time.Sleep(5 * f.retryInterval)
+	f.settle()
 	if got := f.log.String(); strings.Count(got, "\n") != 1 || !strings.Contains(got, "bd has not answered") {
 		t.Fatalf("log = %q, want the one line about the store", got)
 	}

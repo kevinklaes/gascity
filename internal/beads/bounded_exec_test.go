@@ -59,14 +59,9 @@ func requireRecordedPIDsGone(t *testing.T, file string, want int) {
 		if err != nil {
 			t.Fatalf("parse pid %q: %v", raw, err)
 		}
-		deadline := time.Now().Add(5 * time.Second)
-		for !errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) {
-			if time.Now().After(deadline) {
-				_ = syscall.Kill(pid, syscall.SIGKILL)
-				t.Errorf("process %d is still running", pid)
-				break
-			}
-			time.Sleep(10 * time.Millisecond)
+		if !pollUntil(5*time.Second, func() bool { return errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) }) {
+			_ = syscall.Kill(pid, syscall.SIGKILL)
+			t.Errorf("process %d is still running", pid)
 		}
 	}
 }
@@ -168,18 +163,14 @@ func TestBoundedExecReturnsWithoutReapingAndCapsChildren(t *testing.T) {
 
 	close(release)
 	store := storeFolderOf(dir, []string{"BEADS_DIR=" + filepath.Join(dir, "a")})
-	deadline := time.Now().Add(5 * time.Second)
-	for {
+	var left int
+	if !pollUntil(5*time.Second, func() bool {
 		b.mu.Lock()
-		left := b.unreaped[store]
-		b.mu.Unlock()
-		if left == 0 {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("%d children still counted after they exited", left)
-		}
-		time.Sleep(10 * time.Millisecond)
+		defer b.mu.Unlock()
+		left = b.unreaped[store]
+		return left == 0
+	}) {
+		t.Fatalf("%d children still counted after they exited", left)
 	}
 	if err := b.admit(store); err != nil {
 		t.Fatalf("store still refused after its children exited: %v", err)

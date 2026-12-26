@@ -38,11 +38,19 @@ func enableStoreWatch(t *testing.T) *beads.StoreWatch {
 
 func waitFor(t *testing.T, what string, ok func() bool) {
 	t.Helper()
-	for deadline := time.Now().Add(20 * time.Second); !ok(); time.Sleep(10 * time.Millisecond) {
+	if !pollUntil(20*time.Second, ok) {
+		t.Fatalf("timed out waiting for: %s", what)
+	}
+}
+
+// pollUntil reports whether ok became true in time.
+func pollUntil(limit time.Duration, ok func() bool) bool {
+	for deadline := time.Now().Add(limit); !ok(); time.Sleep(10 * time.Millisecond) {
 		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for: %s", what)
+			return false
 		}
 	}
+	return true
 }
 
 func silentStores(watch *beads.StoreWatch) string {
