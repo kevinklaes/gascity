@@ -111,6 +111,9 @@ type CityRuntime struct {
 	watchMu      sync.Mutex
 	watchCleanup func()
 
+	// computeFactsRunning is true while a pass started by startDueComputeFacts runs.
+	computeFactsRunning atomic.Bool
+
 	serviceStateMu          sync.RWMutex
 	cfg                     *config.City
 	sp                      runtime.Provider
@@ -2577,7 +2580,7 @@ func (cr *CityRuntime) beadReconcileTick(ctx context.Context, result DesiredStat
 	// boot pass covers the whole fleet at once on the readiness path, so it takes
 	// only the marker-gated terminal lane and leaves the fleet-proportional live
 	// lane to the first steady-state tick.
-	cr.emitDueComputeFacts(ctx, sessionBeads.OpenInfos(), bootReconcile)
+	cr.startDueComputeFacts(ctx, sessionBeads.OpenInfos(), bootReconcile)
 	// Historical sidecar reconciliation is supervisor-owned and asynchronous.
 	// Keep it off the synchronous boot/readiness pass; the first steady-state
 	// patrol starts one bounded-batch background pass without delaying city

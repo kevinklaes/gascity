@@ -3,11 +3,16 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/session"
 	"github.com/gastownhall/gascity/internal/usage"
 	"github.com/gastownhall/gascity/internal/worker"
@@ -222,34 +227,85 @@ func liveModelSweepCandidate(info session.Info) bool {
 // first steady-state tick costs one tick of billing latency and keeps startup off
 // the critical path (the same trade beadReconcileTick makes for the pool sweep).
 func (cr *CityRuntime) emitDueComputeFacts(ctx context.Context, sessions []session.Info, bootReconcile bool) {
-	if cr.cs == nil {
+	if pass := cr.newComputeFactsPass(); pass != nil {
+		pass.run(ctx, sessions, bootReconcile)
+	}
+}
+
+// startDueComputeFacts runs emitDueComputeFacts off the tick. The pass opens
+// transcripts, and an open on a drive that hangs can't be canceled: on the tick
+// it would stop the whole city. While one pass runs, further ticks skip theirs;
+// what they would have counted stays due. Nothing waits for the pass, a stop of
+// the city included.
+func (cr *CityRuntime) startDueComputeFacts(ctx context.Context, sessions []session.Info, bootReconcile bool) {
+	pass := cr.newComputeFactsPass()
+	if pass == nil || !cr.computeFactsRunning.CompareAndSwap(false, true) {
 		return
+	}
+	sessions = slices.Clone(sessions)
+	go func() {
+		defer cr.computeFactsRunning.Store(false)
+		defer func() {
+			// On the tick a panic was recovered and logged as well.
+			if r := recover(); r != nil && pass.stderr != nil {
+				fmt.Fprintf(pass.stderr, "usage: counting panicked: %v\n", r) //nolint:errcheck // best-effort stderr
+			}
+		}()
+		pass.run(ctx, sessions, bootReconcile)
+	}()
+}
+
+// computeFactsPass is what one pass needs, taken on the tick: a reload replaces
+// the runtime's configuration, provider and stores while the pass may still run.
+type computeFactsPass struct {
+	sink     usage.Sink
+	store    beads.Store
+	cfg      *config.City
+	sp       runtime.Provider
+	cityPath string
+	cityName string
+	stderr   io.Writer
+	memos    *sync.Map
+}
+
+// newComputeFactsPass returns nil when nothing is counted.
+func (cr *CityRuntime) newComputeFactsPass() *computeFactsPass {
+	if cr.cs == nil {
+		return nil
 	}
 	sink := cr.cs.UsageSink()
 	if sink == nil || sink == usage.Discard {
-		return
+		return nil
 	}
 	// Every bead this lane touches is a session bead (Get by session id,
 	// SetMetadata of the usage markers), so it reads the sessions class, not the
 	// work store. Identity to the work store on a city that relocates nothing.
 	store := cr.sessionsBeadStore().Store
 	if store == nil {
-		return
+		return nil
 	}
+	return &computeFactsPass{
+		sink: sink, store: store, cfg: cr.cfg, sp: cr.sp,
+		cityPath: cr.cityPath, cityName: cr.cityName, stderr: cr.stderr, memos: &cr.liveSweepMemos,
+	}
+}
+
+func (p *computeFactsPass) run(ctx context.Context, sessions []session.Info, bootReconcile bool) {
+	sink, store := p.sink, p.store
 	runtimeKind := ""
-	if cr.cfg != nil {
-		runtimeKind = cr.cfg.Session.Provider
+	if p.cfg != nil {
+		runtimeKind = p.cfg.Session.Provider
 	}
 	// Throttle sink-failure noise: a persistently broken sink would otherwise log
 	// once per terminal bead per tick. One line per tick is enough signal that
 	// the sink is failing without flooding the controller log.
 	logged := false
 	logf := func(format string, args ...any) {
-		if logged || cr.stderr == nil {
+		if logged || p.stderr == nil {
 			return
 		}
 		logged = true
-		fmt.Fprintf(cr.stderr, format+"\n", args...) //nolint:errcheck // best-effort stderr
+		fmt.Fprintf(p.stderr, format+"\n", args...) //nolint:errcheck // best-effort stderr
 	}
 	// Lazily built worker factory for the end-of-interval model-usage sweep. It is
 	// constructed at most once per tick, and only when a terminal session actually
@@ -264,10 +320,10 @@ func (cr *CityRuntime) emitDueComputeFacts(ctx context.Context, sessions []sessi
 			return sweepFactory
 		}
 		sweepFactoryTried = true
-		if cr.cfg == nil {
+		if p.cfg == nil {
 			return nil
 		}
-		f, ferr := workerFactoryWithConfig(cr.cityPath, store, cr.sp, cr.cfg)
+		f, ferr := workerFactoryWithConfig(p.cityPath, store, p.sp, p.cfg)
 		if ferr != nil {
 			logf("usage: building worker factory for model-usage sweep failed: %v", ferr)
 			return nil
@@ -287,7 +343,7 @@ func (cr *CityRuntime) emitDueComputeFacts(ctx context.Context, sessions []sessi
 			// lands here too — and on the boot pass it is skipped just like a
 			// snapshot-live one.
 			if liveLane {
-				cr.sweepLiveSessionModelUsage(ctx, b, now, logf, modelSweepFactory)
+				p.sweepLiveSessionModelUsage(ctx, b, now, logf, modelSweepFactory)
 			}
 			return
 		}
@@ -330,7 +386,7 @@ func (cr *CityRuntime) emitDueComputeFacts(ctx context.Context, sessions []sessi
 		// candidate so both lanes retry next tick. The compute fact itself is always
 		// recorded (idempotent), so wall-time accounting is never delayed by a pending
 		// sweep.
-		emitComputeFactForBead(ctx, sink, store, b, runtimeKind, cr.cityName, now, logf, sweepSettled)
+		emitComputeFactForBead(ctx, sink, store, b, runtimeKind, p.cityName, now, logf, sweepSettled)
 	}
 	for _, info := range sessions {
 		// A canceled tick (controller shutdown, reconcile deadline) stops here
@@ -381,7 +437,7 @@ type liveSweepMemo struct {
 // throttled per session (see liveSweepMemo and liveModelSweepMinInterval), so a
 // live fleet costs at most one bounded discovery plus one tail read per session
 // per liveModelSweepMinInterval no matter how fast the reconcile tick spins.
-func (cr *CityRuntime) sweepLiveSessionModelUsage(
+func (p *computeFactsPass) sweepLiveSessionModelUsage(
 	ctx context.Context,
 	b beads.Bead,
 	now time.Time,
@@ -395,7 +451,7 @@ func (cr *CityRuntime) sweepLiveSessionModelUsage(
 	if awakeStart == "" {
 		return
 	}
-	memo := cr.liveSweepMemoFor(b.ID, awakeStart, strings.TrimSpace(b.Metadata["session_key"]))
+	memo := loadLiveSweepMemo(p.memos, b.ID, awakeStart, strings.TrimSpace(b.Metadata["session_key"]))
 	if memo.settledMiss || now.Before(memo.nextSweepAt) {
 		return
 	}
@@ -422,7 +478,7 @@ func (cr *CityRuntime) sweepLiveSessionModelUsage(
 	// the interval floor, or discovery repeats on every tick for a session whose
 	// transcript never resolves.
 	memo.nextSweepAt = now.Add(liveModelSweepMinInterval)
-	cr.storeLiveSweepMemo(b.ID, memo)
+	p.memos.Store(b.ID, memo)
 	if memo.path == "" {
 		return
 	}
@@ -435,7 +491,11 @@ func (cr *CityRuntime) sweepLiveSessionModelUsage(
 // provider session key, or a fresh one stamped with that identity when none is
 // held or the held one describes a superseded epoch or conversation.
 func (cr *CityRuntime) liveSweepMemoFor(sessionID, awakeStart, sessionKey string) liveSweepMemo {
-	if value, ok := cr.liveSweepMemos.Load(sessionID); ok {
+	return loadLiveSweepMemo(&cr.liveSweepMemos, sessionID, awakeStart, sessionKey)
+}
+
+func loadLiveSweepMemo(memos *sync.Map, sessionID, awakeStart, sessionKey string) liveSweepMemo {
+	if value, ok := memos.Load(sessionID); ok {
 		if memo, isMemo := value.(liveSweepMemo); isMemo &&
 			memo.awakeStart == awakeStart && memo.sessionKey == sessionKey {
 			return memo
@@ -444,6 +504,7 @@ func (cr *CityRuntime) liveSweepMemoFor(sessionID, awakeStart, sessionKey string
 	return liveSweepMemo{awakeStart: awakeStart, sessionKey: sessionKey}
 }
 
+// storeLiveSweepMemo replaces what the live sweep remembers about a session.
 func (cr *CityRuntime) storeLiveSweepMemo(sessionID string, memo liveSweepMemo) {
 	cr.liveSweepMemos.Store(sessionID, memo)
 }

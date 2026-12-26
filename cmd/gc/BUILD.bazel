@@ -998,6 +998,7 @@ go_test(
         "compute_awake_set_min_active_test.go",
         "compute_awake_set_routed_demand_idle_test.go",
         "compute_awake_set_test.go",
+        "compute_facts_off_tick_test.go",
         "config_hash_test.go",
         "context_inject_test.go",
         "continuation_nudge_test.go",
