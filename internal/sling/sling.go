@@ -174,6 +174,9 @@ type SlingDeps struct {
 	// DirectSessionResolver optionally materializes direct graph assignee
 	// targets to concrete session bead IDs.
 	DirectSessionResolver func(store beads.Store, cityName, cityPath string, cfg *config.City, target, rigContext string) (string, bool, error)
+	// GraphSettle controls the wait after a graph create with no clear answer.
+	// The zero value waits silently.
+	GraphSettle molecule.SettleOptions
 }
 
 // graphStore returns the store that owns the graph (workflow/v2) beads this
@@ -1370,6 +1373,7 @@ func InstantiateSlingFormula(ctx context.Context, formulaName string, searchPath
 // source→root acquisition order (I5); the keys never collide, so nesting is
 // deadlock-free.
 func InstantiateCompiledSlingFormula(ctx context.Context, recipe *formula.Recipe, formulaName string, opts molecule.Options, sourceBeadID, scopeKind, scopeRef string, a config.Agent, deps SlingDeps, forceGraphV2Replace ...bool) (*molecule.Result, error) {
+	opts.Settle = deps.GraphSettle
 	if opts.PriorityOverride == nil && sourceBeadID != "" {
 		opts.PriorityOverride = BeadPriorityOverride(deps.Store, sourceBeadID)
 	}
@@ -1442,7 +1446,13 @@ func materializeCompiledSlingFormula(ctx context.Context, recipe *formula.Recipe
 	result, err := molecule.Instantiate(ctx, graphStore, recipe, opts)
 	if err != nil {
 		SlingTracef("instantiate molecule-error formula=%s dur=%s err=%v", formulaName, time.Since(instantiateStart), err)
-		if len(replacedSnapshots) > 0 {
+		unsettled := molecule.IsUnsettledGraphError(err)
+		if unsettled && replacedRootID != "" {
+			// The replacement may be live or may still appear, so restoring the
+			// old root could leave two runs.
+			err = fmt.Errorf("replaced root %s stays closed: %w", replacedRootID, err)
+		}
+		if len(replacedSnapshots) > 0 && !unsettled {
 			var rollbackErr error
 			if cleanupErr := closeFailedGraphV2Roots(graphStore, recipe); cleanupErr != nil {
 				rollbackErr = errors.Join(rollbackErr, cleanupErr)

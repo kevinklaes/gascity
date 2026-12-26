@@ -19,6 +19,7 @@ import (
 	"github.com/gastownhall/gascity/internal/execenv"
 	"github.com/gastownhall/gascity/internal/fsys"
 	gitpkg "github.com/gastownhall/gascity/internal/git"
+	"github.com/gastownhall/gascity/internal/molecule"
 	"github.com/gastownhall/gascity/internal/sling"
 	"github.com/gastownhall/gascity/internal/sourceworkflow"
 )
@@ -175,6 +176,9 @@ func (s *Server) execSling(ctx context.Context, body slingBody, _ string) (*slin
 		Branches: apiBranchResolver{cityPath: s.state.CityPath()},
 		Notify:   &apiNotifier{state: s.state},
 		Tracer:   tracer,
+		GraphSettle: molecule.SettleOptions{Notify: func(message string) {
+			fmt.Fprintf(apiSlingStderr(), "gc: %s\n", message) //nolint:errcheck
+		}},
 	}
 	sl, err := sling.New(deps)
 	if err != nil {

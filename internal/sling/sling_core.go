@@ -633,8 +633,11 @@ func attachFormulaToBead(opts SlingOpts, deps SlingDeps, querier BeadQuerier, be
 			// to plain routing on an unrelated molecule/wisp conflict (also
 			// nil error). Either way the convoy was never handed to a live
 			// graph workflow, so close it here — otherwise it leaks as an
-			// open, claim-attracting convoy.
-			graphv2.CloseSyntheticInputConvoy(deps.Store, graphInv.InputConvoy, beadID)
+			// open, claim-attracting convoy. The exception is a launch whose
+			// graph may still appear: that run needs its input.
+			if !molecule.IsUnsettledGraphError(lockedErr) {
+				graphv2.CloseSyntheticInputConvoy(deps.Store, graphInv.InputConvoy, beadID)
+			}
 		}
 		return lockedResult, lockedErr
 	}

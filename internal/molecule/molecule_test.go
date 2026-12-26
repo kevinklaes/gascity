@@ -16,6 +16,14 @@ import (
 	"github.com/gastownhall/gascity/internal/formulatest"
 )
 
+// enableGraphApply turns on batch graph creation until the test ends.
+func enableGraphApply(t *testing.T) {
+	t.Helper()
+	prev := IsGraphApplyEnabled()
+	SetGraphApplyEnabled(true)
+	t.Cleanup(func() { SetGraphApplyEnabled(prev) })
+}
+
 // TestBuildRecipeApplyPlanBugReportFlowV2 checks that the plan built
 // from the real bug-report-flow-v2 formula carries the retry→attempt
 // edge for the teardown step. If the edge is dropped here, the bd
