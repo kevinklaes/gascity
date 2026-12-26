@@ -13,6 +13,24 @@ import "strings"
 // verdict. No Go code inspects what the gate was checking.
 const GateInfraExitCode = 75
 
+// GateNotYetExitCode is the exit status a check command uses to say "there is
+// no answer yet, ask again later". It is neither a pass nor a failure.
+//
+// The number is chosen so that nothing returns it by accident. It lies outside
+// sysexits.h (64-78), the codes curl uses, and the range from 123 up that
+// xargs, timeout, shells and signals use. As an errno, for programs that exit
+// with one, it is ENOTNAM, which Linux does not use in practice and macOS does
+// not define.
+const GateNotYetExitCode = 118
+
+// IsNotYet reports whether a check ran to completion and answered "not yet".
+// Callers that honor the answer must test for it before ClassifyInfraBlind: the
+// exit status is a deliberate answer, and wins over any string on stderr.
+func IsNotYet(result GateResult) bool {
+	return result.Outcome == GateFail && result.ExitCode != nil &&
+		*result.ExitCode == GateNotYetExitCode
+}
+
 // gateInfraMarkers are the failure strings Gas City's own tools print when a
 // read cannot see its infrastructure. They are a defense-in-depth layer under
 // GateInfraExitCode, for gate commands that simply propagate `gc`/`bd` output

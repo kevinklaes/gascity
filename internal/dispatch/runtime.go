@@ -14,6 +14,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/convergence"
 	"github.com/gastownhall/gascity/internal/formula"
 	"github.com/gastownhall/gascity/internal/molecule"
 	"github.com/gastownhall/gascity/internal/sourceworkflow"
@@ -134,6 +135,33 @@ const workflowFailedReason = "workflow_failed"
 // ErrControlPending reports that a control bead is not yet processable but
 // should be retried later.
 var ErrControlPending = errors.New("workflow control pending")
+
+// CheckNotYetError reports that a control bead's check ran and answered "not
+// yet" (convergence.GateNotYetExitCode). Nothing was recorded on the bead for
+// that answer. It unwraps to ErrControlPending, so a caller that only knows
+// "retry later" needs no special case; a serve loop can use it to set the check
+// aside for a while.
+type CheckNotYetError struct {
+	BeadID    string // control bead whose check answered
+	Iteration int    // iteration the check was asked about
+	Stderr    string // the check's stderr, clipped for tracing
+}
+
+func newCheckNotYetError(beadID string, iteration int, result convergence.GateResult) *CheckNotYetError {
+	return &CheckNotYetError{
+		BeadID:    beadID,
+		Iteration: iteration,
+		Stderr:    traceClipString(result.Stderr, traceCheckOutputCap),
+	}
+}
+
+// Error names the control bead and the iteration.
+func (e *CheckNotYetError) Error() string {
+	return fmt.Sprintf("%s: check for iteration %d answered not yet", e.BeadID, e.Iteration)
+}
+
+// Unwrap returns ErrControlPending.
+func (e *CheckNotYetError) Unwrap() error { return ErrControlPending }
 
 // ErrControlGraphMalformed reports that a control bead refers to graph state
 // that cannot become valid by waiting.

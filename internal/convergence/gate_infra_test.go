@@ -83,3 +83,35 @@ func TestClassifyInfraBlind(t *testing.T) {
 		})
 	}
 }
+
+func TestIsNotYet(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name   string
+		result GateResult
+		want   bool
+	}{
+		{name: "not yet", result: GateResult{Outcome: GateFail, ExitCode: exitCode(118)}, want: true},
+		{
+			name:   "not yet with an infrastructure string on stderr",
+			result: GateResult{Outcome: GateFail, ExitCode: exitCode(GateNotYetExitCode), Stderr: "Access denied for user 'root'"},
+			want:   true,
+		},
+		{name: "pass", result: GateResult{Outcome: GatePass, ExitCode: exitCode(0)}},
+		{name: "ordinary failure", result: GateResult{Outcome: GateFail, ExitCode: exitCode(1)}},
+		{name: "infrastructure", result: GateResult{Outcome: GateFail, ExitCode: exitCode(GateInfraExitCode)}},
+		{name: "killed by a signal", result: GateResult{Outcome: GateFail, ExitCode: exitCode(-1)}},
+		{name: "timeout", result: GateResult{Outcome: GateTimeout}},
+		{name: "failure without a code", result: GateResult{Outcome: GateFail}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := IsNotYet(tc.result); got != tc.want {
+				t.Fatalf("IsNotYet = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
