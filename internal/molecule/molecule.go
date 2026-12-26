@@ -59,6 +59,9 @@ type Options struct {
 	// the intended assignee in metadata for later activation.
 	DeferAssignees bool
 
+	// Settle controls the lookup after a graph create with no clear answer.
+	Settle SettleOptions
+
 	nativeStepTopologyPrepared bool
 }
 
@@ -837,9 +840,13 @@ func Instantiate(ctx context.Context, store beads.Store, recipe *formula.Recipe,
 	}
 	if !opts.DeferAssignees && IsGraphApplyEnabled() {
 		if applier, ok := beads.GraphApplyFor(store); ok {
+			started := opts.Settle.now()
 			result, err := instantiateViaGraphApply(ctx, applier, recipe, opts)
 			if err == nil {
 				return result, nil
+			}
+			if rootKey := graphRootKey(recipe); rootKey != "" && graphCreateMayHaveLanded(err) {
+				return instantiateAfterUnknownCreate(ctx, store, applier, recipe, opts, rootKey, started, err)
 			}
 			if !isTransientGraphApplyError(err) {
 				return nil, err

@@ -7,6 +7,7 @@ go_library(
         "claim_exact.go",
         "cleanup.go",
         "graph_apply.go",
+        "graph_settle.go",
         "molecule.go",
         "native_step_topology.go",
         "workflow_bead.go",
@@ -20,6 +21,7 @@ go_library(
         "//internal/formula",
         "//internal/fsys",
         "//internal/pathutil",
+        "//internal/sourceworkflow",
     ],
 )
 
@@ -32,6 +34,7 @@ go_test(
         "claim_exact_test.go",
         "cleanup_test.go",
         "cook_choosing_store_test.go",
+        "graph_settle_test.go",
         "molecule_test.go",
         "native_step_topology_test.go",
         "testenv_import_test.go",

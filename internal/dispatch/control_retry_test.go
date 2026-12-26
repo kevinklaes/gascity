@@ -13,6 +13,7 @@ import (
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/molecule"
 	beadslib "github.com/steveyegge/beads"
 )
 
@@ -146,6 +147,11 @@ func TestClassifyControllerErrorTiers(t *testing.T) {
 			errors.New("getIssue: bd serve at https://bd.example answered 500 internal: internal error (request_id r1)"),
 			errors.New("cannot reach bd serve at https://bd.example: getIssue: TCP connection to 192.0.2.10:443 failed (dial tcp "),
 		), want: TierAvailability},
+		// A graph create that couldn't be settled is classified by the answer it wraps.
+		{name: "unsettled graph create after a 503", err: fmt.Errorf("instantiating drain item formula: %w", &molecule.UnsettledGraphError{
+			RootKey: "graphv2-root:input:item",
+			Err:     errors.New("bd create --graph: exit status 1: graph create: applyBatch: bd serve at https://bd.example answered 503 busy: the store is busy"),
+		}), want: TierAvailability},
 		// Real refusals stay hard, and only the status in bd's phrase counts.
 		{name: "bd serve 401", err: errors.New("getIssue: bd serve at https://bd.example answered 401 unauthorized: invalid token"), want: TierNone},
 		{name: "bd serve 400 with 5xx numbers elsewhere", err: errors.New("getIssue: bd serve at https://bd.example:5030 answered 400 invalid_request: issue 503 is malformed"), want: TierNone},
