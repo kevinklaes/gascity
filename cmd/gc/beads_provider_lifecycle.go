@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	goruntime "runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1647,6 +1648,7 @@ func runProviderOwnedOpStrict(parent context.Context, timeout time.Duration, scr
 	start := time.Now()
 	err := runChildGroup(cmd)
 	traceProviderScriptCall(script, providerScriptTraceDir(environ), args, start, err)
+	reportProviderScript(parent, ctx, cmd, args, start, timeout, err)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return fmt.Errorf("provider-owned beads %s: %w", op, ctxErr)
@@ -3959,6 +3961,26 @@ func runProviderOpWithEnv(script string, environ []string, args ...string) error
 	return runProviderOpWithEnvContext(context.Background(), script, environ, args...)
 }
 
+// providerScriptNotNeeded is the exit status with which a script says that it
+// had nothing to do. Its store wasn't asked.
+const providerScriptNotNeeded = 2
+
+// reportProviderScript tells the store watch how a script has ended. A script
+// that sets up a store names its folder as an argument.
+func reportProviderScript(parent, ctx context.Context, cmd *exec.Cmd, args []string, start time.Time, limit time.Duration, err error) {
+	environ := cmd.Env
+	op := "operation"
+	if len(args) > 0 {
+		op = args[0]
+	}
+	if op == "init" && len(args) > 1 {
+		environ = overlayEnvEntries(slices.Clone(environ), map[string]string{"BEADS_DIR": filepath.Join(args[1], ".beads")})
+	}
+	state := cmd.ProcessState
+	answered := state != nil && state.Exited() && state.ExitCode() != providerScriptNotNeeded && (err == nil || ctx.Err() == nil)
+	beads.DefaultStoreWatch().ReportProviderScript(parent, ctx, environ, start, op, limit, answered)
+}
+
 func runProviderOpWithEnvContext(parent context.Context, script string, environ []string, args ...string) error {
 	op := ""
 	if len(args) > 0 {
@@ -3980,12 +4002,13 @@ func runProviderOpWithEnvContext(parent context.Context, script string, environ 
 	start := time.Now()
 	err := runChildGroup(cmd)
 	traceProviderScriptCall(script, providerScriptTraceDir(environ), args, start, err)
+	reportProviderScript(parent, ctx, cmd, args, start, providerOpTimeout(op), err)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return fmt.Errorf("exec beads %s: %w", args[0], ctxErr)
 		}
 		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) && exitErr.ExitCode() == 2 {
+		if errors.As(err, &exitErr) && exitErr.ExitCode() == providerScriptNotNeeded {
 			return nil // Not needed
 		}
 		// Detect missing script or missing dolt binary.

@@ -67,7 +67,8 @@ func (e *UnreapedChildrenError) Error() string {
 func isStoreNotAnswering(err error) bool {
 	var timeout *CommandTimeoutError
 	var unreaped *UnreapedChildrenError
-	return errors.As(err, &timeout) || errors.As(err, &unreaped)
+	var silent *StoreSilentError
+	return errors.As(err, &timeout) || errors.As(err, &unreaped) || errors.As(err, &silent)
 }
 
 // boundedExec runs commands so that the caller always gets control back a few
@@ -99,6 +100,8 @@ type boundedExecResult struct {
 	stdout []byte
 	stderr string
 	err    error
+	// started is true when there was a child, however it ended.
+	started bool
 	// exited is true when the child ended by itself, with whatever status.
 	exited bool
 }
@@ -151,10 +154,11 @@ func (b *boundedExec) run(ctx context.Context, store string, cmd *exec.Cmd) boun
 			remove()
 		}
 		done <- boundedExecResult{
-			stdout: stdout.Bytes(),
-			stderr: stderr.String(),
-			err:    err,
-			exited: cmd.ProcessState != nil && cmd.ProcessState.Exited(),
+			stdout:  stdout.Bytes(),
+			stderr:  stderr.String(),
+			err:     err,
+			started: cmd.ProcessState != nil,
+			exited:  cmd.ProcessState != nil && cmd.ProcessState.Exited(),
 		}
 	}()
 

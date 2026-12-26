@@ -122,6 +122,28 @@ func execCommandRunner(parent context.Context, env map[string]string, withoutAmb
 		trace := newBDExecTrace(start, dir, name, args)
 		trace("start", nil)
 
+		overrides := env
+		if withoutAmbientBeads {
+			baseEnv = envWithoutPrefix(baseEnv, beadsEnvPrefix)
+			overrides = maps.Clone(env)
+			for key, value := range overrides {
+				if strings.HasPrefix(key, beadsEnvPrefix) && value == "" {
+					delete(overrides, key)
+				}
+			}
+		}
+		environ := execEnvFor(name, baseEnv, overrides)
+		store := ""
+		if name == "bd" {
+			store = storeFolderOf(dir, environ)
+			if err := admitBDCall(parent, store, execName, dir, environ); err != nil {
+				trace("refused", err)
+				return nil, err
+			}
+			// The wait for another call's result is no part of this one.
+			start = time.Now()
+		}
+
 		timeout := bdCommandTimeoutFor(name, args)
 		ctx, cancel := context.WithTimeout(parent, timeout)
 		defer cancel()
@@ -137,27 +159,12 @@ func execCommandRunner(parent context.Context, env map[string]string, withoutAmb
 
 		cmd := exec.CommandContext(ctx, execName, args...)
 		cmd.Dir = dir
-		overrides := env
-		if withoutAmbientBeads {
-			baseEnv = envWithoutPrefix(baseEnv, beadsEnvPrefix)
-			overrides = maps.Clone(env)
-			for key, value := range overrides {
-				if strings.HasPrefix(key, beadsEnvPrefix) && value == "" {
-					delete(overrides, key)
-				}
-			}
-		}
-		cmd.Env = execEnvFor(name, baseEnv, overrides)
-		store := ""
-		if name == "bd" {
-			store = storeFolderOf(dir, cmd.Env)
-			if err := bdBoundedExec.admit(store); err != nil {
-				trace("refused", err)
-				return nil, err
-			}
-		}
+		cmd.Env = environ
 		res := bdBoundedExec.run(ctx, store, cmd)
 		out, stderr, err := res.stdout, res.stderr, res.err
+		if name == "bd" {
+			reportBDCall(parent, ctx, store, execName, dir, environ, args, start, timeout, res)
+		}
 
 		recordBDExecTelemetry(name, dir, args, start, out, stderr, err)
 
@@ -686,20 +693,22 @@ var bdPurgeCommandTimeout = 60 * time.Second
 // execPurge runs bd purge in its own process group, bounded by
 // bdPurgeCommandTimeout.
 func execPurge(dir string, env, args []string) ([]byte, error) {
-	start := time.Now()
-	timeout := bdPurgeCommandTimeout
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-
+	parent := context.Background()
 	store := storeFolderOf(dir, env)
-	if err := bdBoundedExec.admit(store); err != nil {
+	if err := admitBDCall(parent, store, "bd", dir, env); err != nil {
 		return nil, err
 	}
+	start := time.Now()
+	timeout := bdPurgeCommandTimeout
+	ctx, cancel := context.WithTimeout(parent, timeout)
+	defer cancel()
+
 	cmd := exec.CommandContext(ctx, "bd", args...)
 	cmd.Dir = dir
 	cmd.Env = env
 
 	res := bdBoundedExec.run(ctx, store, cmd)
+	reportBDCall(parent, ctx, store, "bd", dir, env, args, start, timeout, res)
 	err := res.err
 	traceExit := 0
 	if err != nil {

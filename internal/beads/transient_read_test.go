@@ -12,6 +12,7 @@ func TestBDTransientReadStopsAfterTimeout(t *testing.T) {
 		calls int
 	}{
 		"gc's own limit":       {&CommandTimeoutError{Limit: time.Minute}, 1},
+		"silent store":         {&StoreSilentError{Store: "/store/.beads"}, 1},
 		"unreaped children":    {&UnreapedChildrenError{Store: "/store/.beads", Count: 4}, 1},
 		"broken connection":    {errors.New("exit status 1: invalid connection"), bdTransientReadAttempts},
 		"server's own timeout": {errors.New("exit status 1: read tcp: i/o timeout"), bdTransientReadAttempts},

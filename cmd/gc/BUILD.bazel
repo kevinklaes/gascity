@@ -1490,6 +1490,8 @@ go_test(
         "store_health_timeout_test.go",
         "store_open_config_load_bench_test.go",
         "store_open_config_reuse_heal_test.go",
+        "store_outage_fixture_test.go",
+        "store_outage_test.go",
         "store_rollout_test.go",
         "store_target_exec_test.go",
         "strict_warnings_test.go",

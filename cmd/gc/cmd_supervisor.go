@@ -1212,6 +1212,8 @@ func stopManagedCity(mc *managedCity, cityPath string, stderr io.Writer) error {
 	if mc == nil {
 		return nil
 	}
+	// A stopped city has no silent stores. If it starts again, it finds out anew.
+	defer beads.DefaultStoreWatch().DropCity(cityPath)
 	mc.cancel()
 	timeout := managedCityStopTimeout(mc)
 	var stopErr error
@@ -1273,10 +1275,11 @@ func stopManagedCity(mc *managedCity, cityPath string, stderr io.Writer) error {
 	return stopErr
 }
 
-func stopManagedCityPreservingSessions(mc *managedCity, _ string, stderr io.Writer) error {
+func stopManagedCityPreservingSessions(mc *managedCity, cityPath string, stderr io.Writer) error {
 	if mc == nil {
 		return nil
 	}
+	defer beads.DefaultStoreWatch().DropCity(cityPath)
 	if mc.cr != nil {
 		mc.cr.preserveSessionsOnShutdown()
 	}
@@ -1663,6 +1666,9 @@ func runSupervisor(stdout, stderr io.Writer) int {
 		// while the API stays responsive.
 		notifySdState(stderr, sdnotify.Watchdog)
 	}
+
+	// The first city that starts may already have a store that doesn't answer.
+	defer beads.DefaultStoreWatch().Enable()()
 
 	// Initial reconcile.
 	safeReconcile()
@@ -2067,6 +2073,7 @@ func reconcileCities(
 	// init (self-removed from cities + recorded backoff) and was then
 	// unregistered — without this, re-registering the fixed city would
 	// inherit the old backoff.
+	var forgotten []string
 	cr.BatchUpdate(func(
 		_ map[string]*managedCity,
 		_ map[string]cityInitProgress,
@@ -2081,9 +2088,13 @@ func reconcileCities(
 		for path := range initFailures {
 			if _, ok := desired[path]; !ok {
 				delete(initFailures, path)
+				forgotten = append(forgotten, path)
 			}
 		}
 	})
+	for _, path := range forgotten {
+		beads.DefaultStoreWatch().DropCity(path)
+	}
 
 	// Detect name drift: if a running city's registry name changed,
 	// schedule a stop/restart so live routing matches registry identity.
@@ -2215,6 +2226,7 @@ func startOneCity(
 			) {
 				delete(initFailures, path)
 			})
+			beads.DefaultStoreWatch().DropCity(path)
 		}
 		return
 	}

@@ -162,6 +162,7 @@ go_test(
         "sqlite_store_schema_test.go",
         "sqlite_store_sequence_floor_process_linux_test.go",
         "sqlite_store_test.go",
+        "store_watch_test.go",
         "testenv_import_test.go",
         "transient_read_test.go",
         "unread_store_notice_internal_test.go",
