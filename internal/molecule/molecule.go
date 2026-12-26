@@ -864,7 +864,13 @@ func Instantiate(ctx context.Context, store beads.Store, recipe *formula.Recipe,
 			graphApplyTracef("graph-apply unavailable recipe=%s store=%T", recipe.Name, store)
 		}
 	}
+	return instantiateSequential(store, recipe, opts)
+}
 
+// instantiateSequential creates the recipe's beads one by one and wires their
+// dependencies afterwards. It is the path for stores without graph apply and
+// the fallback when graph apply keeps failing with a transient error.
+func instantiateSequential(store beads.Store, recipe *formula.Recipe, opts Options) (*Result, error) {
 	// Merge variable defaults from recipe with caller-provided vars.
 	vars := applyVarDefaults(opts.Vars, recipe.Vars)
 	priorityOverride := clonePriority(opts.PriorityOverride)
