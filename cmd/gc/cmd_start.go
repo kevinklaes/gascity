@@ -1005,6 +1005,7 @@ func doStartStandalone(args []string, controllerMode bool, stdout, stderr io.Wri
 
 	// One-shot reconciliation (default): no drain (kill is fine).
 	// Create a signal-aware context so Ctrl-C cancels in-flight starts.
+	defer claimSigterm(sigtermLeave)()
 	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 

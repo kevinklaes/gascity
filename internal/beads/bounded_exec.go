@@ -10,6 +10,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/gastownhall/gascity/internal/processgroup"
 )
 
 const (
@@ -136,7 +138,9 @@ func (b *boundedExec) run(ctx context.Context, store string, cmd *exec.Cmd) boun
 		cmd.Stderr = &stderr
 		err := cmd.Start()
 		if err == nil {
+			remove := processgroup.Default.Add(func() { _ = killCommandTree(cmd) })
 			err = b.wait(cmd)
+			remove()
 		}
 		done <- boundedExecResult{
 			stdout: stdout.Bytes(),

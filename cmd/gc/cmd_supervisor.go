@@ -1445,6 +1445,7 @@ func runSupervisor(stdout, stderr io.Writer) int {
 
 	// Signal handler: SIGINT/SIGTERM → shutdown, SIGHUP → immediate reconcile.
 	sigCh := make(chan os.Signal, 2)
+	defer claimSigterm(sigtermLeave)()
 	supervisorSignalNotify(sigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
 	defer signal.Stop(sigCh)
 	shutdownSignalsDone := make(chan struct{})

@@ -1645,7 +1645,7 @@ func runProviderOwnedOpStrict(parent context.Context, timeout time.Duration, scr
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	start := time.Now()
-	err := cmd.Run()
+	err := runChildGroup(cmd)
 	traceProviderScriptCall(script, providerScriptTraceDir(environ), args, start, err)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -3456,7 +3456,7 @@ func runProviderProbe(script, cityPath, provider string) bool {
 		cmd.Env = env
 	}
 	start := time.Now()
-	err := cmd.Run()
+	err := runChildGroup(cmd)
 	traceProviderScriptCall(script, cityPath, []string{"probe"}, start, err)
 	return err == nil
 }
@@ -3978,7 +3978,7 @@ func runProviderOpWithEnvContext(parent context.Context, script string, environ 
 	cmd.Stderr = &stderr
 
 	start := time.Now()
-	err := cmd.Run()
+	err := runChildGroup(cmd)
 	traceProviderScriptCall(script, providerScriptTraceDir(environ), args, start, err)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {

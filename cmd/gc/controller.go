@@ -1313,6 +1313,7 @@ func runController(
 	defer cancel()
 
 	// Signal handler: SIGINT/SIGTERM → cancel.
+	defer claimSigterm(sigtermLeave)()
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	go func() {
