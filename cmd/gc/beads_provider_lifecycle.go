@@ -3967,6 +3967,9 @@ const providerScriptNotNeeded = 2
 
 // reportProviderScript tells the store watch how a script has ended. A script
 // that sets up a store names its folder as an argument.
+//
+// A health check that fails is no answer: it also fails at once when nothing
+// listens, as after a start that hung.
 func reportProviderScript(parent, ctx context.Context, cmd *exec.Cmd, args []string, start time.Time, limit time.Duration, err error) {
 	environ := cmd.Env
 	op := "operation"
@@ -3977,7 +3980,8 @@ func reportProviderScript(parent, ctx context.Context, cmd *exec.Cmd, args []str
 		environ = overlayEnvEntries(slices.Clone(environ), map[string]string{"BEADS_DIR": filepath.Join(args[1], ".beads")})
 	}
 	state := cmd.ProcessState
-	answered := state != nil && state.Exited() && state.ExitCode() != providerScriptNotNeeded && (err == nil || ctx.Err() == nil)
+	answered := state != nil && state.Exited() && state.ExitCode() != providerScriptNotNeeded &&
+		(err == nil || (ctx.Err() == nil && op != "health"))
 	beads.DefaultStoreWatch().ReportProviderScript(parent, ctx, environ, start, op, limit, answered)
 }
 

@@ -13,8 +13,6 @@ import (
 	"syscall"
 	"testing"
 	"time"
-
-	"github.com/gastownhall/gascity/internal/processgroup/processgrouptest"
 )
 
 // writeStubBD installs a stub bd in its own folder and returns its path.
@@ -73,7 +71,6 @@ while :; do sleep 0.1; done
 `
 
 func TestBoundedExecKillsTreeThatIgnoresSIGTERM(t *testing.T) {
-	processgrouptest.RequireRealProcessSignals(t)
 	setBDTimeout(t, &bdReadCommandTimeout, time.Second)
 	dir := t.TempDir()
 	pids := filepath.Join(dir, "pids")
@@ -94,7 +91,6 @@ func TestBoundedExecKillsTreeThatIgnoresSIGTERM(t *testing.T) {
 }
 
 func TestBoundedExecPurgeKillsTree(t *testing.T) {
-	processgrouptest.RequireRealProcessSignals(t)
 	setBDTimeout(t, &bdPurgeCommandTimeout, time.Second)
 	dir := t.TempDir()
 	pids := filepath.Join(dir, "pids")
@@ -109,7 +105,6 @@ func TestBoundedExecPurgeKillsTree(t *testing.T) {
 }
 
 func TestBoundedExecReturnsWithoutReapingAndCapsChildren(t *testing.T) {
-	processgrouptest.RequireRealProcessSignals(t)
 	setBDTimeout(t, &bdReadCommandTimeout, 200*time.Millisecond)
 	release := make(chan struct{})
 	b := newBoundedExec()
@@ -195,21 +190,21 @@ func TestBoundedExecStoreFolder(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	real := filepath.Join(root, "real")
-	if err := os.MkdirAll(filepath.Join(real, ".beads"), 0o755); err != nil {
+	target := filepath.Join(root, "real")
+	if err := os.MkdirAll(filepath.Join(target, ".beads"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	link := filepath.Join(root, "link")
-	if err := os.Symlink(real, link); err != nil {
+	if err := os.Symlink(target, link); err != nil {
 		t.Fatal(err)
 	}
-	want := filepath.Join(real, ".beads")
+	want := filepath.Join(target, ".beads")
 	for name, got := range map[string]string{
 		"environment":        storeFolderOf("/elsewhere", []string{"BEADS_DIR=" + want}),
 		"last value wins":    storeFolderOf("/elsewhere", []string{"BEADS_DIR=/old", "BEADS_DIR=" + want}),
 		"through a link":     storeFolderOf("", []string{"BEADS_DIR=" + filepath.Join(link, ".beads")}),
 		"working folder":     storeFolderOf(link, nil),
-		"relative to folder": storeFolderOf(real, []string{"BEADS_DIR=.beads"}),
+		"relative to folder": storeFolderOf(target, []string{"BEADS_DIR=.beads"}),
 	} {
 		if got != want {
 			t.Errorf("%s: folder = %q, want %q", name, got, want)

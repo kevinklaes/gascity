@@ -25,6 +25,8 @@ type stubStoreCity struct {
 	cr    *CityRuntime
 	sp    *runtime.Fake
 	ctx   context.Context
+	// log is what the city's runtime writes to stderr.
+	log *syncBuffer
 
 	dirty    atomic.Bool
 	provider string
@@ -43,6 +45,7 @@ echo "$BEADS_DIR $*" >> "` + calls + `"
 case "$1" in
 version|--version) echo "bd version 1.3.4" ;;
 list|show) cat "$BEADS_DIR/list.json" 2>/dev/null || echo "[]" ;;
+create) echo '{"id":"new-1","title":"new","status":"open","issue_type":"task","created_at":"'"$(date -u +%Y-%m-%dT%H:%M:%SZ)"'"}' ;;
 *) echo "[]" ;;
 esac
 `
@@ -60,13 +63,16 @@ func newStubStoreCity(t *testing.T, calls, name string, rigs ...string) *stubSto
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := &stubStoreCity{t: t, path: filepath.Join(root, name), calls: calls, sp: runtime.NewFake()}
+	c := &stubStoreCity{t: t, path: filepath.Join(root, name), calls: calls, sp: runtime.NewFake(), log: newSyncBuffer()}
 	const metadata = `{"database":"dolt","backend":"dolt","dolt_mode":"proxied-server","dolt_database":"hq"}`
 	writeScopeBeadsMetadata(t, c.path, metadata)
 	toml := fmt.Sprintf("[workspace]\nname = %q\n\n[beads]\nprovider = \"bd\"\n", name)
 	for _, rig := range rigs {
 		writeScopeBeadsMetadata(t, c.rigPath(rig), metadata)
-		toml += fmt.Sprintf("\n[[rigs]]\nname = %q\npath = %q\nprefix = %q\n", rig, c.rigPath(rig), rig[:2])
+		if err := os.MkdirAll(filepath.Join(c.rigPath(rig), "formulas"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		toml += fmt.Sprintf("\n[[rigs]]\nname = %q\npath = %q\nprefix = %q\nformulas_dir = %q\n", rig, c.rigPath(rig), rig[:2], filepath.Join(c.rigPath(rig), "formulas"))
 		toml += fmt.Sprintf("\n[[agent]]\nname = \"worker\"\ndir = %q\nstart_command = \"true\"\nmin_active_sessions = 0\nmax_active_sessions = 2\n", rig)
 	}
 	if err := os.WriteFile(filepath.Join(c.path, "city.toml"), []byte(toml), 0o600); err != nil {
@@ -112,6 +118,29 @@ func (c *stubStoreCity) store(rig string) string {
 	return filepath.Join(c.rigPath(rig), ".beads")
 }
 
+// setBeads makes a store list these beads, given as JSON.
+func (c *stubStoreCity) setBeads(rig, list string) {
+	c.t.Helper()
+	if err := os.WriteFile(filepath.Join(c.store(rig), "list.json"), []byte(list), 0o600); err != nil {
+		c.t.Fatal(err)
+	}
+}
+
+// addOrder gives a rig an order that is due at once and then not for an hour. It
+// returns the file to which every run adds a line.
+func (c *stubStoreCity) addOrder(rig string) (runs string) {
+	c.t.Helper()
+	if err := os.MkdirAll(filepath.Join(c.rigPath(rig), "orders"), 0o755); err != nil {
+		c.t.Fatal(err)
+	}
+	runs = filepath.Join(c.rigPath(rig), "runs")
+	order := fmt.Sprintf("[order]\nexec = %q\ntrigger = \"cooldown\"\ninterval = \"1h\"\n", "echo ran >> '"+runs+"'")
+	if err := os.WriteFile(filepath.Join(c.rigPath(rig), "orders", "ping.toml"), []byte(order), 0o600); err != nil {
+		c.t.Fatal(err)
+	}
+	return runs
+}
+
 func (c *stubStoreCity) hang(rig string) {
 	c.t.Helper()
 	if err := os.WriteFile(filepath.Join(c.store(rig), "hang"), nil, 0o600); err != nil {
@@ -141,10 +170,14 @@ func (c *stubStoreCity) start() {
 		Cfg: cfg, SP: c.sp, Dops: newDrainOps(c.sp), Rec: events.Discard,
 		BuildFn:                 supervisorBuildAgentsFn(c.path, name, io.Discard),
 		BuildFnWithSessionBeads: supervisorBuildAgentsFnWithSessionBeads(c.path, name, io.Discard),
-		LogPrefix:               "gc test", Stdout: io.Discard, Stderr: io.Discard,
+		LogPrefix:               "gc test", Stdout: io.Discard, Stderr: c.log,
 	})
 	c.cr.setControllerState(newControllerState(c.ctx, cfg, c.sp, events.NewFake(), name, c.path))
 }
+
+// reconcileSessions makes the ticks reconcile sessions too, as they do once the
+// supervisor runs the city.
+func (c *stubStoreCity) reconcileSessions() { c.cr.sessionDrains = newDrainTracker() }
 
 func (c *stubStoreCity) tick() {
 	c.cr.tick(c.ctx, &c.dirty, &c.provider, c.path, &c.pools, "patrol")

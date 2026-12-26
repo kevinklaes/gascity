@@ -18,6 +18,7 @@ import (
 
 	"github.com/gastownhall/gascity/internal/api"
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/runtime"
 )
 
 // stubCallLimit is the time limit of a bd call in these tests.
@@ -91,13 +92,19 @@ const (
 func TestStoreOutageOfOneRigLeavesTheOthersAlone(t *testing.T) {
 	watch := enableStoreWatch(t)
 	c := newStubStoreCity(t, stubStoreBD(t), "alpha", "one", "two")
-	work := `[{"id":"on-1","title":"work","status":"in_progress","issue_type":"task","assignee":"worker-1","metadata":{}}]`
-	if err := os.WriteFile(filepath.Join(c.store("one"), "list.json"), []byte(work), 0o600); err != nil {
-		t.Fatal(err)
-	}
 	c.start()
+	c.reconcileSessions()
 	c.tick()
 	c.hang("one")
+	runs := c.addOrder("two")
+	c.cr.orderRescanLast = time.Time{} // The next tick finds the order.
+	due := time.Now()
+	c.tick()
+	waitFor(t, "the order of the other rig", func() bool { return fileLines(t, runs) > 0 })
+	// The limit of one call and of one trial call, and as much again for a busy machine.
+	if took := time.Since(due); took > 4*stubCallLimit {
+		t.Errorf("the other rig's order came %s late", took)
+	}
 	waitFor(t, "the rig's store to be refused", func() bool {
 		c.tick()
 		return silentStores(watch) == "one"
@@ -112,14 +119,8 @@ func TestStoreOutageOfOneRigLeavesTheOthersAlone(t *testing.T) {
 			t.Error("the tick made no call to the other rig's store")
 		}
 	}
-	calls, err := os.ReadFile(c.calls)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, line := range strings.Split(string(calls), "\n") {
-		if fields := strings.Fields(line); len(fields) > 1 && (fields[1] == "update" || fields[1] == "close") && strings.Contains(line, "on-1") {
-			t.Errorf("claimed work in the silent store was touched: %s", line)
-		}
+	if got := fileLines(t, runs); got != 1 {
+		t.Errorf("the other rig's order ran %d times, want once", got)
 	}
 	c.answer("one")
 	waitFor(t, "the rig's store to be used again", func() bool { return len(watch.Outages()) == 0 })
@@ -130,15 +131,118 @@ func TestStoreOutageOfOneRigLeavesTheOthersAlone(t *testing.T) {
 	}
 }
 
+// fileLines counts the lines of a file that may not exist yet.
+func fileLines(t *testing.T, path string) int {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+	return strings.Count(string(data), "\n")
+}
+
+// TestStoreOutageKeepsClaimedWork has a pool session that works on a bead of a
+// rig. Without the rig's store nothing shows that the session has work; without
+// the city's store nothing shows that the bead's session exists.
+func TestStoreOutageKeepsClaimedWork(t *testing.T) {
+	const (
+		worker  = "worker-1"
+		session = `[{"id":"al-1","title":"worker","status":"open","issue_type":"session","labels":["gc:session","template:one/worker"],` +
+			`"created_at":"2026-01-01T00:00:00Z","metadata":{"session_name":"worker-1","template":"one/worker","agent_name":"one/worker-1",` +
+			`"pool_slot":"1","pool_managed":"true","session_origin":"ephemeral","state":"active"}}]`
+		work = `[{"id":"on-1","title":"work","status":"in_progress","issue_type":"task","assignee":"worker-1",` +
+			`"created_at":"2026-01-01T00:00:00Z","metadata":{"gc.routed_to":"one/worker"}}]`
+	)
+	for name, tc := range map[string]struct {
+		silent string
+		// cold makes the store fall silent before gc has read any bead of it.
+		// Later on, what gc remembers of the store protects the session too.
+		cold bool
+	}{
+		"rig":      {"one", false},
+		"cold rig": {"one", true},
+		"city":     {"", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			watch := enableStoreWatch(t)
+			c := newStubStoreCity(t, stubStoreBD(t), "alpha", "one")
+			c.setBeads("", session)
+			c.setBeads("one", work)
+			if err := c.sp.Start(context.Background(), worker, runtime.Config{}); err != nil {
+				t.Fatal(err)
+			}
+			if tc.cold {
+				c.hang(tc.silent)
+			}
+			c.start()
+			c.reconcileSessions()
+			check := func(when string) {
+				t.Helper()
+				if got := c.log.String(); strings.Contains(got, "released orphaned pool work") {
+					t.Fatalf("%s: claimed work was released:\n%s", when, got)
+				}
+				if !c.sp.IsRunning(worker) || c.sp.CountCalls("Stop", worker) != 0 || c.sp.CountCalls("Interrupt", worker) != 0 {
+					t.Fatalf("%s: the session was stopped:\n%s", when, c.log.String())
+				}
+				if drain := c.cr.sessionDrains.get("al-1"); drain != nil {
+					t.Fatalf("%s: the session is drained: %s", when, drain.reason)
+				}
+				if draining, err := c.cr.dops.isDraining(worker); err != nil || draining {
+					t.Fatalf("%s: the session is draining = %v, %v", when, draining, err)
+				}
+			}
+			if !tc.cold {
+				c.tick()
+				check("healthy")
+				c.hang(tc.silent)
+			}
+			waitFor(t, "the store to be refused", func() bool {
+				c.tick()
+				return silentStores(watch) != ""
+			})
+			for range 3 {
+				c.tick()
+			}
+			check("silent")
+		})
+	}
+}
+
 func TestStoreOutageOfOneCityLeavesTheOtherAlone(t *testing.T) {
 	watch := enableStoreWatch(t)
 	calls := stubStoreBD(t)
 	alpha, beta := newStubStoreCity(t, calls, "alpha", "one"), newStubStoreCity(t, calls, "beta", "one")
-	alpha.start()
-	beta.start()
+	for _, c := range []*stubStoreCity{alpha, beta} {
+		c.start()
+		c.reconcileSessions()
+	}
 	alpha.hang("")
 	alpha.hang("one")
+	before, blocked := alpha.bdCalls(""), make(chan struct{})
 	began := time.Now()
+	go func() {
+		defer close(blocked)
+		alpha.tick()
+	}()
+	waitFor(t, "a call that hangs", func() bool { return alpha.bdCalls("") > before })
+	requireTick := func() {
+		t.Helper()
+		before, began := beta.bdCalls("")+beta.bdCalls("one"), time.Now()
+		beta.tick()
+		if took := time.Since(began); took >= stubCallLimit {
+			t.Errorf("the other city's tick took %s", took)
+		}
+		if beta.bdCalls("")+beta.bdCalls("one") == before {
+			t.Error("the other city made no bd call")
+		}
+	}
+	requireTick()
+	select {
+	case <-blocked:
+		t.Error("the silent city's tick was over before the other city's: nothing was shown")
+	default:
+	}
+	<-blocked
 	waitFor(t, "both stores of the city to be refused", func() bool {
 		alpha.tick()
 		return silentStores(watch) == "city,one" || silentStores(watch) == "one,city"
@@ -153,15 +257,7 @@ func TestStoreOutageOfOneCityLeavesTheOtherAlone(t *testing.T) {
 			t.Errorf("outage %+v is not the first city's", outage)
 		}
 	}
-	before := beta.bdCalls("") + beta.bdCalls("one")
-	began = time.Now()
-	beta.tick()
-	if took := time.Since(began); took >= stubCallLimit {
-		t.Errorf("the other city's tick took %s", took)
-	}
-	if beta.bdCalls("")+beta.bdCalls("one") == before {
-		t.Error("the other city made no bd call")
-	}
+	requireTick()
 }
 
 func TestStoreOutageEndsScaleCheck(t *testing.T) {
@@ -221,7 +317,7 @@ func serveCities(t *testing.T, cities *cityRegistry) {
 	t.Setenv("GC_HOME", t.TempDir())
 	oldURL, oldAlive := effectiveAPIBaseURLHook, supervisorAliveHook
 	effectiveAPIBaseURLHook = func() (string, error) { return "http://" + net.JoinHostPort(host, strconv.Itoa(number)), nil }
-	supervisorAliveHook = func() int { return os.Getpid() }
+	supervisorAliveHook = os.Getpid
 	t.Cleanup(func() { effectiveAPIBaseURLHook, supervisorAliveHook = oldURL, oldAlive })
 }
 
@@ -245,9 +341,24 @@ func TestStoreOutageInStatus(t *testing.T) {
 		}
 		return stdout.String()
 	}
-	healthy := status(false)
-	if strings.Contains(healthy, "not answered") || len(supervisorStoreOutages()) != 0 {
-		t.Fatalf("a healthy city shows an outage:\n%s", healthy)
+	oldManager, oldReachable := supervisorServiceManagerActive, supervisorAPIReachable
+	supervisorServiceManagerActive = func() bool { return false }
+	supervisorAPIReachable = func() bool { return true }
+	t.Cleanup(func() { supervisorServiceManagerActive, supervisorAPIReachable = oldManager, oldReachable })
+	supervisorStatus := func(asJSON bool) string {
+		t.Helper()
+		var stdout, stderr strings.Builder
+		if code := supervisorStatusWithOptions(&stdout, &stderr, asJSON); code != 0 || stderr.String() != "" {
+			t.Fatalf("gc supervisor status = %d, stderr: %s", code, stderr.String())
+		}
+		return stdout.String()
+	}
+	healthy, healthySupervisor := status(false), supervisorStatus(false)
+	healthySupervisorJSON := supervisorStatus(true)
+	for _, text := range []string{healthy, healthySupervisor, healthySupervisorJSON} {
+		if strings.Contains(text, "not answered") || strings.Contains(text, "store_outages") {
+			t.Fatalf("a healthy city shows an outage:\n%s", text)
+		}
 	}
 
 	c.hang("")
@@ -259,8 +370,8 @@ func TestStoreOutageInStatus(t *testing.T) {
 		}
 	}
 	waitFor(t, "both stores to be refused", func() bool { return len(silentStores(watch)) == len("city,one") })
-	if got := supervisorStoreOutages(); len(got) != 0 {
-		t.Fatalf("shown before it was announced: %+v", got)
+	if got := supervisorStatus(false); got != healthySupervisor {
+		t.Fatalf("shown before it was announced:\n%s", got)
 	}
 	for _, outage := range watch.Outages() {
 		watch.MarkAnnounced(outage)
@@ -282,8 +393,20 @@ func TestStoreOutageInStatus(t *testing.T) {
 	if !decoded.Partial || len(decoded.StoreOutages) != 2 || decoded.StoreOutages[0].Path != c.store("") || decoded.StoreOutages[0].Since.IsZero() {
 		t.Fatalf("gc status --json = %+v", decoded)
 	}
-	if got := supervisorStoreOutages(); len(got) != 2 || got[0].City != "alpha" || got[1].Store != "one" {
-		t.Fatalf("supervisor status = %+v", got)
+	text = supervisorStatus(false)
+	if !strings.HasPrefix(text, healthySupervisor+"Store alpha/city: bd has not answered since ") ||
+		!strings.Contains(text, "\nStore alpha/one: bd has not answered since ") {
+		t.Fatalf("gc supervisor status =\n%s", text)
+	}
+	var supervisorJSON struct {
+		StoreOutages []cityStoreOutage `json:"store_outages"`
+	}
+	if err := json.Unmarshal([]byte(supervisorStatus(true)), &supervisorJSON); err != nil {
+		t.Fatal(err)
+	}
+	if got := supervisorJSON.StoreOutages; len(got) != 2 || got[0].City != "alpha" || got[0].Store != "city" ||
+		got[1].Store != "one" || got[1].Path != c.store("one") || got[1].Since.IsZero() || got[1].LastError == "" {
+		t.Fatalf("gc supervisor status --json = %+v", got)
 	}
 
 	c.answer("")
@@ -292,8 +415,66 @@ func TestStoreOutageInStatus(t *testing.T) {
 	if got := status(false); got != healthy {
 		t.Fatalf("gc status after the recovery =\n%s\nwant as before the outage:\n%s", got, healthy)
 	}
-	if got := supervisorStoreOutages(); len(got) != 0 {
-		t.Fatalf("still shown after the recovery: %+v", got)
+	if got := supervisorStatus(false); got != healthySupervisor {
+		t.Fatalf("gc supervisor status after the recovery =\n%s", got)
+	}
+	if got := supervisorStatus(true); got != healthySupervisorJSON {
+		t.Fatalf("gc supervisor status --json after the recovery =\n%s", got)
+	}
+}
+
+// TestStoreOutageStatusSaysWhenItCouldNotAsk runs both status commands next to a
+// supervisor whose API gives no usable answer.
+func TestStoreOutageStatusSaysWhenItCouldNotAsk(t *testing.T) {
+	t.Setenv("GC_SESSION", "fake")
+	enableStoreWatch(t)
+	c := newStubStoreCity(t, stubStoreBD(t), "alpha")
+	serveCities(t, newCityRegistry())
+	oldManager, oldReachable := supervisorServiceManagerActive, supervisorAPIReachable
+	supervisorServiceManagerActive = func() bool { return false }
+	supervisorAPIReachable = func() bool { return true }
+	t.Cleanup(func() { supervisorServiceManagerActive, supervisorAPIReachable = oldManager, oldReachable })
+	release := make(chan struct{})
+	broken := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "broken", http.StatusInternalServerError)
+	}))
+	t.Cleanup(broken.Close)
+	hanging := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { <-release }))
+	t.Cleanup(hanging.Close)
+	t.Cleanup(func() { close(release) })
+
+	for name, tc := range map[string]struct {
+		url   func() (string, error)
+		noAPI string
+		want  string
+	}{
+		"no address":     {func() (string, error) { return "", errors.New("no address") }, "", "no address"},
+		"failed request": {func() (string, error) { return broken.URL, nil }, "", "asking the supervisor"},
+		"no answer":      {func() (string, error) { return hanging.URL, nil }, "", "did not answer within 2s"},
+		"switched off":   {func() (string, error) { return broken.URL, nil }, "1", ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("GC_NO_API", tc.noAPI)
+			effectiveAPIBaseURLHook = tc.url // serveCities puts it back.
+			for command, run := range map[string]func(stdout, stderr *strings.Builder){
+				"gc status":            func(stdout, stderr *strings.Builder) { cmdCityStatus([]string{c.path}, false, stdout, stderr) },
+				"gc supervisor status": func(stdout, stderr *strings.Builder) { supervisorStatusWithOptions(stdout, stderr, false) },
+			} {
+				var stdout, stderr strings.Builder
+				run(&stdout, &stderr)
+				warning := command + ": warning: silent stores not checked: "
+				want := 1
+				if tc.want == "" {
+					want = 0
+				}
+				if got := strings.Count(stderr.String(), warning); got != want || !strings.Contains(stderr.String(), tc.want) {
+					t.Errorf("%s: %d warnings, want %d with %q; stderr:\n%s", command, got, want, tc.want, stderr.String())
+				}
+				if strings.Contains(stdout.String(), "not checked") {
+					t.Errorf("%s: the warning is on stdout", command)
+				}
+			}
+		})
 	}
 }
 
@@ -305,7 +486,7 @@ func TestStoreOutageStatusHonorsAPISwitch(t *testing.T) {
 		return "", context.Canceled
 	}
 	t.Setenv("GC_NO_API", "1")
-	if got := supervisorStoreOutages(); got != nil {
-		t.Fatalf("outages = %+v", got)
+	if got, err := supervisorStoreOutages(); got != nil || err != nil {
+		t.Fatalf("outages = %+v, %v", got, err)
 	}
 }

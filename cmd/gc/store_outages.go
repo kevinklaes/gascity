@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"time"
 
@@ -37,53 +38,71 @@ type cityStoreOutage struct {
 	api.StoreOutage
 }
 
-// supervisorCities asks the supervisor for its cities. It returns nil when there
-// is no answer in time or the API is switched off.
-func supervisorCities() []api.CityInfo {
+// supervisorCities asks the supervisor for its cities. It returns none when the
+// API is switched off, and an error when there is no answer in time.
+func supervisorCities() ([]api.CityInfo, error) {
 	if disabled, _ := classifyGCNoAPI(os.Getenv("GC_NO_API")); disabled {
-		return nil
+		return nil, nil
 	}
 	baseURL, err := effectiveAPIBaseURLHook()
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("finding the supervisor's API: %w", err)
 	}
-	answer := make(chan []api.CityInfo, 1)
+	type answer struct {
+		cities []api.CityInfo
+		err    error
+	}
+	answers := make(chan answer, 1)
 	go func() {
 		cities, err := effectiveAPIClientFactory(baseURL).ListCities()
-		if err != nil {
-			cities = nil
-		}
-		answer <- cities
+		answers <- answer{cities, err}
 	}()
 	select {
-	case cities := <-answer:
-		return cities
+	case got := <-answers:
+		if got.err != nil {
+			return nil, fmt.Errorf("asking the supervisor: %w", got.err)
+		}
+		return got.cities, nil
 	case <-time.After(storeOutageQueryLimit):
-		return nil
+		return nil, fmt.Errorf("the supervisor did not answer within %s", storeOutageQueryLimit)
 	}
 }
 
-func supervisorStoreOutages() []cityStoreOutage {
+// warnStoresNotChecked says that a status command could not ask about silent
+// stores, so that its output isn't taken for "every store answers".
+func warnStoresNotChecked(stderr io.Writer, command string, err error) {
+	fmt.Fprintf(stderr, "%s: warning: silent stores not checked: %v\n", command, err) //nolint:errcheck // best-effort stderr
+}
+
+func supervisorStoreOutages() ([]cityStoreOutage, error) {
+	cities, err := supervisorCities()
+	if err != nil {
+		return nil, err
+	}
 	var out []cityStoreOutage
-	for _, city := range supervisorCities() {
+	for _, city := range cities {
 		for _, outage := range city.StoreOutages {
 			out = append(out, cityStoreOutage{City: city.Name, StoreOutage: outage})
 		}
 	}
-	return out
+	return out, nil
 }
 
 // cityStoreOutages returns the silent stores of one city.
-func cityStoreOutages(cityPath string) []api.StoreOutage {
+func cityStoreOutages(cityPath string) ([]api.StoreOutage, error) {
 	if supervisorAliveHook() == 0 {
-		return nil
+		return nil, nil
 	}
-	for _, city := range supervisorCities() {
+	cities, err := supervisorCities()
+	if err != nil {
+		return nil, err
+	}
+	for _, city := range cities {
 		if samePath(city.Path, cityPath) {
-			return city.StoreOutages
+			return city.StoreOutages, nil
 		}
 	}
-	return nil
+	return nil, nil
 }
 
 func cityStoreIsSilent(outages []api.StoreOutage) bool {

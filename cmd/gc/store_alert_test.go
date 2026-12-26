@@ -4,7 +4,11 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
 	"os"
 	"path/filepath"
@@ -31,6 +35,8 @@ type alertFixture struct {
 	sp     *runtime.Fake
 	log    *syncBuffer
 	offset atomic.Int64
+	// took is how long ago the calls to the stores began.
+	took time.Duration
 }
 
 const alertSession = "lead"
@@ -73,7 +79,7 @@ func (f *alertFixture) call(rig string, answered bool) {
 	environ := []string{"GC_CITY_PATH=" + f.city, "GC_RIG=" + rig, "BEADS_DIR=" + filepath.Join(f.city, rig, ".beads")}
 	ctx, cancel := context.WithTimeout(context.Background(), -time.Second)
 	defer cancel()
-	f.watch.ReportProviderScript(context.Background(), ctx, environ, time.Now(), "start", 2*time.Minute, answered)
+	f.watch.ReportProviderScript(context.Background(), ctx, environ, time.Now().Add(-f.took), "start", 2*time.Minute, answered)
 }
 
 // settle gives a message that must not be sent the time of ten retries.
@@ -89,21 +95,40 @@ func (f *alertFixture) nudges() []string {
 	return out
 }
 
-func (f *alertFixture) events() []string {
+func (f *alertFixture) events() []events.Event {
 	f.t.Helper()
 	list, err := events.ReadFiltered(filepath.Join(f.city, ".gc", "events.jsonl"), events.Filter{})
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		f.t.Fatal(err)
 	}
-	var out []string
-	for _, event := range list {
-		out = append(out, event.Type)
+	return list
+}
+
+// requireStoreEvent compares an event with the outages it is about. duration is
+// zero for an outage that goes on.
+func requireStoreEvent(t *testing.T, event events.Event, eventType string, outages []beads.StoreOutage, duration time.Duration) {
+	t.Helper()
+	if event.Type != eventType {
+		t.Fatalf("event = %s, want %s", event.Type, eventType)
 	}
-	return out
+	var got events.BeadsStoreSilencePayload
+	if err := json.Unmarshal(event.Payload, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.City != "alpha" || got.DurationSeconds != int64(duration/time.Second) || len(got.Stores) != len(outages) {
+		t.Fatalf("payload = %+v, want city alpha, %s and %d stores", got, duration, len(outages))
+	}
+	for i, outage := range outages {
+		store := got.Stores[i]
+		if store.Name != storeOutageName(outage) || store.Path != outage.Store || !store.Since.Equal(outage.Since) || store.LastError != outage.LastError {
+			t.Errorf("store %d = %+v, want %+v", i, store, outage)
+		}
+	}
 }
 
 func TestStoreAlertOncePerOutage(t *testing.T) {
 	f := newAlertFixture(t)
+	f.took = 90 * time.Second
 	for range 2 {
 		f.call("", false)
 		f.call("one", false)
@@ -117,7 +142,8 @@ func TestStoreAlertOncePerOutage(t *testing.T) {
 		f.check(f.ctx)
 	}
 	waitFor(t, "the message", func() bool { return len(f.nudges()) == 1 })
-	since := f.watch.Outages()[0].Since.Local().Format("15:04 MST")
+	first := f.watch.Outages()
+	since := first[0].Since.Local().Format("15:04 MST")
 	want := "gc: bd has not answered since " + since + " for alpha: city, one. Last error: store start timed out after 2m0s. Nothing was closed or released."
 	if got := f.nudges()[0]; got != want {
 		t.Fatalf("message = %q\nwant      %q", got, want)
@@ -125,6 +151,7 @@ func TestStoreAlertOncePerOutage(t *testing.T) {
 
 	f.call("", true)
 	f.call("one", true)
+	answered, _ := f.watch.AnsweredAfter(first[1])
 	for range 3 {
 		f.check(f.ctx)
 	}
@@ -133,6 +160,7 @@ func TestStoreAlertOncePerOutage(t *testing.T) {
 		t.Fatalf("recovery message = %q", got)
 	}
 
+	f.took = 0
 	f.call("one", false)
 	f.call("one", false)
 	f.pass(5 * time.Minute)
@@ -142,11 +170,21 @@ func TestStoreAlertOncePerOutage(t *testing.T) {
 	if got := f.nudges(); len(got) != 3 || !strings.Contains(got[2], " for alpha: one. ") {
 		t.Fatalf("messages = %q", got)
 	}
-	wantEvents := []string{events.BeadsStoreSilent, events.BeadsStoreRecovered, events.BeadsStoreSilent}
-	if got := f.events(); strings.Join(got, " ") != strings.Join(wantEvents, " ") {
-		t.Fatalf("events = %q, want %q", got, wantEvents)
+	list := f.events()
+	if len(list) != 3 {
+		t.Fatalf("events = %+v, want three", list)
 	}
-	// The message must reach the session without a store.
+	requireStoreEvent(t, list[0], events.BeadsStoreSilent, first, 0)
+	silentFor := answered.Sub(first[0].Since).Round(time.Second)
+	if silentFor < 90*time.Second {
+		t.Fatalf("the stores were silent for %s, want 90s", silentFor)
+	}
+	requireStoreEvent(t, list[1], events.BeadsStoreRecovered, first, silentFor)
+	requireStoreEvent(t, list[2], events.BeadsStoreSilent, f.watch.Outages(), 0)
+	// The message must reach the session without a store and without gc's queue.
+	if _, err := os.Stat(filepath.Join(f.city, ".gc", "nudges")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the alert used the nudge queue: %v", err)
+	}
 	entries, err := os.ReadDir(f.city)
 	if err != nil {
 		t.Fatal(err)
@@ -413,6 +451,135 @@ func TestStoreAlertWhileTheCityStarts(t *testing.T) {
 	start()
 	a.check(ctx)
 	waitFor(t, "the recovery message", func() bool { return c.sp.CountCalls("Nudge", session) == 2 })
+}
+
+// TestStoreOutageOfManagedStoreThatNeverStarts starts a city whose store script
+// hangs. gc then asks the script for the store's health, which fails at once
+// because nothing listens. That is no answer from the store.
+func TestStoreOutageOfManagedStoreThatNeverStarts(t *testing.T) {
+	watch := enableStoreWatch(t)
+	city, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := gcBeadsBdScriptPath(city)
+	if err := os.MkdirAll(filepath.Dir(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	healthy := filepath.Join(city, "healthy")
+	body := "#!/bin/sh\ncase \"$1\" in\nstart) exec sleep 120 ;;\nhealth) [ -e '" + healthy + "' ] ;;\nesac\n"
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil { //nolint:gosec // the script must be executable
+		t.Fatal(err)
+	}
+	setScopedBeadsProviderForTest(t, city, "bd")
+	oldTimeout := providerOpTimeout
+	t.Cleanup(func() { providerOpTimeout = oldTimeout })
+	providerOpTimeout = func(op string) time.Duration {
+		if op == "start" {
+			return 300 * time.Millisecond
+		}
+		return 10 * time.Second
+	}
+
+	for range 2 {
+		if err := ensureBeadsProvider(city); err == nil {
+			t.Fatal("the start should time out")
+		}
+	}
+	outages := watch.Outages()
+	if len(outages) != 1 || outages[0].Unanswered != 2 || outages[0].Store != filepath.Join(city, ".beads") ||
+		outages[0].LastError != "store start timed out after 300ms" {
+		t.Fatalf("outages = %+v, want the city's store with two calls", outages)
+	}
+
+	if err := os.WriteFile(healthy, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = ensureBeadsProvider(city) // What follows the health check needs a real server.
+	if got := watch.Outages(); len(got) != 0 {
+		t.Fatalf("outages after a good health check = %+v", got)
+	}
+}
+
+// TestStoreAlertsOfASupervisor goes the whole way, from a store that hangs to
+// the message, with nothing but what the supervisor starts.
+func TestStoreAlertsOfASupervisor(t *testing.T) {
+	t.Setenv("GC_HOME", t.TempDir())
+	restore := beads.SetStoreTimesForTesting(stubCallLimit, 100*time.Millisecond)
+	t.Cleanup(restore)
+	oldAfter, oldInterval := storeAlertAfter, storeAlertCheckInterval
+	storeAlertAfter, storeAlertCheckInterval = time.Second, 20*time.Millisecond
+	t.Cleanup(func() { storeAlertAfter, storeAlertCheckInterval = oldAfter, oldInterval })
+	c := newStubStoreCity(t, stubStoreBD(t), "alpha")
+	c.addLead()
+	c.start()
+	session := config.NamedSessionRuntimeName("alpha", c.cr.cfg.Workspace, "lead")
+	if err := c.sp.Start(context.Background(), session, runtime.Config{}); err != nil {
+		t.Fatal(err)
+	}
+	cities := newCityRegistry()
+	cities.Add(c.path, &managedCity{cr: c.cr, name: "alpha", started: true, cancel: func() {}, done: make(chan struct{})})
+	log := newSyncBuffer()
+	stop := startStoreAlerts(context.Background(), supervisor.NewRegistry(supervisor.RegistryPath()), cities, log)
+	t.Cleanup(stop)
+
+	c.hang("")
+	env := map[string]string{"BEADS_DIR": c.store(""), "GC_CITY_PATH": c.path}
+	if _, err := beads.ExecCommandRunnerWithEnv(env)(c.path, "bd", "list"); err == nil {
+		t.Fatal("the stub should hang")
+	}
+	waitFor(t, "the message", func() bool { return c.sp.CountCalls("Nudge", session) == 1 })
+	c.answer("")
+	waitFor(t, "the recovery message", func() bool { return c.sp.CountCalls("Nudge", session) == 2 })
+	list, err := events.ReadFiltered(filepath.Join(c.path, ".gc", "events.jsonl"), events.Filter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 2 || list[0].Type != events.BeadsStoreSilent || list[1].Type != events.BeadsStoreRecovered {
+		t.Fatalf("events = %+v; log:\n%s", list, log.String())
+	}
+	stop()
+	if _, err := beads.ExecCommandRunnerWithEnv(env)(c.path, "bd", "list"); err != nil {
+		t.Fatal(err)
+	}
+	if got := beads.DefaultStoreWatch().Outages(); len(got) != 0 {
+		t.Fatalf("outages after the supervisor stopped = %+v", got)
+	}
+}
+
+// TestStoreAlertsAreStartedBySupervisor fails when runSupervisor no longer
+// starts the alerts, or starts them after the first city: nothing else would
+// notice, because the feature is silent as long as every store answers.
+func TestStoreAlertsAreStartedBySupervisor(t *testing.T) {
+	file, err := parser.ParseFile(token.NewFileSet(), "cmd_supervisor.go", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var alerts, firstReconcile token.Pos
+	for _, decl := range file.Decls {
+		function, ok := decl.(*ast.FuncDecl)
+		if !ok || function.Name.Name != "runSupervisor" {
+			continue
+		}
+		ast.Inspect(function.Body, func(node ast.Node) bool {
+			call, ok := node.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			if name, ok := call.Fun.(*ast.Ident); ok {
+				switch {
+				case name.Name == "startStoreAlerts" && alerts == token.NoPos:
+					alerts = call.Pos()
+				case name.Name == "safeReconcile" && firstReconcile == token.NoPos:
+					firstReconcile = call.Pos()
+				}
+			}
+			return true
+		})
+	}
+	if alerts == token.NoPos || firstReconcile == token.NoPos || alerts > firstReconcile {
+		t.Fatalf("runSupervisor must call startStoreAlerts before its first safeReconcile; positions %d and %d", alerts, firstReconcile)
+	}
 }
 
 func TestStoreAlertUnknownRecipientIsAWarning(t *testing.T) {

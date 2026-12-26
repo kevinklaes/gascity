@@ -1020,7 +1020,10 @@ func supervisorStatusWithOptions(stdout, stderr io.Writer, asJSON bool) int {
 	}
 	var outages []cityStoreOutage
 	if running {
-		outages = supervisorStoreOutages()
+		var err error
+		if outages, err = supervisorStoreOutages(); err != nil {
+			warnStoresNotChecked(stderr, "gc supervisor status", err)
+		}
 	}
 	if asJSON {
 		payload := map[string]any{

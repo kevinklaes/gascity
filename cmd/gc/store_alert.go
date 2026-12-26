@@ -18,15 +18,19 @@ import (
 	"github.com/gastownhall/gascity/internal/supervisor"
 )
 
-const (
+// Variables, so that tests can shorten them.
+var (
 	// storeAlertAfter is how long a store must have been silent before it is
 	// announced. A second call without an answer is needed as well.
 	storeAlertAfter = 5 * time.Minute
+	// storeAlertCheckInterval is how often the supervisor looks at its record.
+	storeAlertCheckInterval = 10 * time.Second
+)
+
+const (
 	// storeAlertMinUnanswered is the number of calls in a row without an answer
 	// that an announcement needs.
 	storeAlertMinUnanswered = 2
-	// storeAlertCheckInterval is how often the supervisor looks at its record.
-	storeAlertCheckInterval = 10 * time.Second
 	// storeAlertSendLimit is how long a message may take to reach the session
 	// before the delay is logged.
 	storeAlertSendLimit = 60 * time.Second
@@ -123,8 +127,8 @@ func startStoreAlerts(ctx context.Context, reg *supervisor.Registry, cities *cit
 	a.record = func(city storeAlertCity, eventType string, payload events.BeadsStoreSilencePayload) {
 		recordStoreSilenceEvent(city, eventType, payload, stderr)
 	}
+	ticker := time.NewTicker(storeAlertCheckInterval)
 	go func() {
-		ticker := time.NewTicker(storeAlertCheckInterval)
 		defer ticker.Stop()
 		for {
 			select {

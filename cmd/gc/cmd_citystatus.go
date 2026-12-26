@@ -193,7 +193,10 @@ func cmdCityStatus(args []string, jsonOutput bool, stdout, stderr io.Writer) int
 
 	// Asked before the store is opened, because opening a store that doesn't
 	// answer takes minutes.
-	outages := cityStoreOutages(cityPath)
+	outages, err := cityStoreOutages(cityPath)
+	if err != nil {
+		warnStoresNotChecked(stderr, "gc status", err)
+	}
 	if cityStoreIsSilent(outages) {
 		return cityStatusWithoutStore(cityPath, cfg, outages, jsonOutput, stdout, stderr)
 	}
