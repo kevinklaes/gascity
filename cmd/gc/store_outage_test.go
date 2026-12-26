@@ -123,16 +123,23 @@ func TestStoreOutageOfOneCityLeavesTheOtherAlone(t *testing.T) {
 	beta.start()
 	alpha.hang("")
 	alpha.hang("one")
+	began := time.Now()
 	waitFor(t, "both stores of the city to be refused", func() bool {
 		alpha.tick()
 		return silentStores(watch) == "city,one" || silentStores(watch) == "one,city"
 	})
+	// Each store may cost its time limit and one trial, but no pauses of a cache
+	// that tries again and again.
+	if took := time.Since(began); took > 12*stubCallLimit {
+		t.Errorf("the silent stores held the city up for %s", took)
+	}
 	for _, outage := range watch.Outages() {
 		if outage.City != alpha.path {
 			t.Errorf("outage %+v is not the first city's", outage)
 		}
 	}
-	before, began := beta.bdCalls("")+beta.bdCalls("one"), time.Now()
+	before := beta.bdCalls("") + beta.bdCalls("one")
+	began = time.Now()
 	beta.tick()
 	if took := time.Since(began); took >= stubCallLimit {
 		t.Errorf("the other city's tick took %s", took)

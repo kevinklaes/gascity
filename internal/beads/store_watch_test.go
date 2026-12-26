@@ -455,3 +455,31 @@ func TestStoreWatchUntilSilent(t *testing.T) {
 		t.Fatalf("next command = %v, want a refusal", err)
 	}
 }
+
+func TestStoreWatchCacheFillIsNotRepeatedForSilentStore(t *testing.T) {
+	for name, tc := range map[string]struct {
+		err   error
+		calls int
+	}{
+		"gc's own limit": {&CommandTimeoutError{Limit: time.Minute}, 1},
+		"refused":        {&StoreSilentError{Store: "/store/.beads"}, 1},
+		"other error":    {errors.New("exit status 1: server is starting"), 3},
+	} {
+		t.Run(name, func(t *testing.T) {
+			calls := 0
+			cache := NewCachingStore(NewBdStore(t.TempDir(), func(_, _ string, args ...string) ([]byte, error) {
+				if args[0] == "list" {
+					calls++
+				}
+				return nil, tc.err
+			}), nil)
+			cache.primeRetryDelay = func(int) time.Duration { return 0 }
+			if err := cache.prime(context.Background()); !errors.Is(err, tc.err) {
+				t.Fatalf("error = %v, want %v", err, tc.err)
+			}
+			if calls != tc.calls {
+				t.Fatalf("fills tried = %d, want %d", calls, tc.calls)
+			}
+		})
+	}
+}
