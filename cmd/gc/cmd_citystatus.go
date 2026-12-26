@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -37,6 +38,8 @@ type StatusJSON struct {
 	Summary           StatusSummaryJSON            `json:"summary"`
 	Partial           bool                         `json:"partial,omitempty"`
 	PartialErrors     []string                     `json:"partial_errors,omitempty"`
+	// StoreOutages are the stores of the city that bd doesn't answer for.
+	StoreOutages []api.StoreOutage `json:"store_outages,omitempty"`
 }
 
 type WorkspaceJSON struct {
@@ -188,6 +191,13 @@ func cmdCityStatus(args []string, jsonOutput bool, stdout, stderr io.Writer) int
 		return 1
 	}
 
+	// Asked before the store is opened, because opening a store that doesn't
+	// answer takes minutes.
+	outages := cityStoreOutages(cityPath)
+	if cityStoreIsSilent(outages) {
+		return cityStatusWithoutStore(cityPath, cfg, outages, jsonOutput, stdout, stderr)
+	}
+
 	storeStderr := stderr
 	if jsonOutput {
 		storeStderr = io.Discard
@@ -211,7 +221,27 @@ func cmdCityStatus(args []string, jsonOutput bool, stdout, stderr io.Writer) int
 	}
 	dops := newDrainOps(sp)
 	c, reason := cityStatusAPIClient(cityPath)
-	return routeCityStatus(cityPath, cfg, sp, dops, c, reason, jsonOutput, stdout, stderr)
+	return routeCityStatusWithOutages(cityPath, cfg, sp, dops, c, reason, outages, jsonOutput, stdout, stderr)
+}
+
+// cityStatusWithoutStore shows what can be told about a city whose own store
+// doesn't answer. Like any status without its sessions it is partial and exits
+// with 1.
+func cityStatusWithoutStore(cityPath string, cfg *config.City, outages []api.StoreOutage, jsonOutput bool, stdout, stderr io.Writer) int {
+	statusSnapshot := newSessionBeadSnapshotWithError(errors.New("the city's store was not read: bd does not answer for it"))
+	sp, err := newStatusSessionProviderForCityWithSnapshot(cfg, cityPath, statusSnapshot)
+	if err != nil {
+		message := fmt.Sprintf("gc status: %v", err)
+		if jsonOutput {
+			return writeJSONError(stdout, stderr, "session_provider_failed", message, 1)
+		}
+		fmt.Fprintln(stderr, message) //nolint:errcheck // best-effort stderr
+		return 1
+	}
+	if jsonOutput {
+		return doCityStatusJSONWithDiagnosticAndSnapshot(sp, cfg, cityPath, nil, nil, statusSnapshot, outages, stdout, stderr)
+	}
+	return doCityStatusWithOutages(sp, newDrainOps(sp), cfg, cityPath, nil, statusSnapshot, outages, stdout, stderr)
 }
 
 // cityStatusAPIClient returns (client, "") when the API path is available,
@@ -243,6 +273,22 @@ func routeCityStatus(
 	jsonOutput bool,
 	stdout, stderr io.Writer,
 ) int {
+	return routeCityStatusWithOutages(cityPath, cfg, sp, dops, c, nilReason, nil, jsonOutput, stdout, stderr)
+}
+
+// routeCityStatusWithOutages is routeCityStatus for a city with rigs whose
+// stores don't answer.
+func routeCityStatusWithOutages(
+	cityPath string,
+	cfg *config.City,
+	sp runtime.Provider,
+	dops drainOps,
+	c *api.Client,
+	nilReason string,
+	outages []api.StoreOutage,
+	jsonOutput bool,
+	stdout, stderr io.Writer,
+) int {
 	var cr api.CachedRead[api.StatusView]
 	return routeRead(c, "status", nilReason, stderr,
 		func() error {
@@ -250,7 +296,9 @@ func routeCityStatus(
 			cr, err = c.GetStatus()
 			return err
 		},
-		func() int { return renderCityStatusFromAPI(cityPath, cr, dops, jsonOutput, stdout) },
+		func() int {
+			return renderCityStatusFromAPIWithOutages(cityPath, cr, dops, outages, jsonOutput, stdout)
+		},
 		func() int {
 			store, diagnostic, code := openCityStatusStore(cityPath, stderr)
 			if code != 0 {
@@ -258,9 +306,9 @@ func routeCityStatus(
 			}
 			statusSnapshot := loadStatusSessionSnapshot(cityPath, cfg, cliSessionStore(store, cfg, cityPath), stderr)
 			if jsonOutput {
-				return doCityStatusJSONWithDiagnosticAndSnapshot(sp, cfg, cityPath, store, diagnostic, statusSnapshot, stdout, stderr)
+				return doCityStatusJSONWithDiagnosticAndSnapshot(sp, cfg, cityPath, store, diagnostic, statusSnapshot, outages, stdout, stderr)
 			}
-			return doCityStatusWithStoreAndSnapshot(sp, dops, cfg, cityPath, store, statusSnapshot, stdout, stderr)
+			return doCityStatusWithOutages(sp, dops, cfg, cityPath, store, statusSnapshot, outages, stdout, stderr)
 		},
 	)
 }
@@ -274,7 +322,12 @@ func routeCityStatus(
 // server is the controller, so the CLI resolves that locally via
 // controllerStatusForCity — same call the fallback path makes).
 func renderCityStatusFromAPI(cityPath string, cr api.CachedRead[api.StatusView], dops drainOps, jsonOutput bool, stdout io.Writer) int {
+	return renderCityStatusFromAPIWithOutages(cityPath, cr, dops, nil, jsonOutput, stdout)
+}
+
+func renderCityStatusFromAPIWithOutages(cityPath string, cr api.CachedRead[api.StatusView], dops drainOps, outages []api.StoreOutage, jsonOutput bool, stdout io.Writer) int {
 	snapshot := snapshotFromStatusView(cityPath, cr.Body)
+	snapshot.StoreOutages = outages
 	if jsonOutput {
 		writeCityStatusJSONWithCache(snapshot, snapshot.Summary, cr.AgeSeconds, stdout)
 		return 0
@@ -568,7 +621,21 @@ func doCityStatusWithStoreAndSnapshot(
 	statusSnapshot *sessionBeadSnapshot,
 	stdout, stderr io.Writer,
 ) int {
+	return doCityStatusWithOutages(sp, dops, cfg, cityPath, store, statusSnapshot, nil, stdout, stderr)
+}
+
+func doCityStatusWithOutages(
+	sp runtime.Provider,
+	dops drainOps,
+	cfg *config.City,
+	cityPath string,
+	store beads.Store,
+	statusSnapshot *sessionBeadSnapshot,
+	outages []api.StoreOutage,
+	stdout, stderr io.Writer,
+) int {
 	snapshot := collectCityStatusSnapshotFromStoreSnapshot(sp, cfg, cityPath, store, statusSnapshot, stderr)
+	addStoreOutages(&snapshot, outages, store)
 	renderCityStatusText(snapshot, dops, stdout)
 
 	// Track session-snapshot degradation so we can render the textual report
@@ -606,7 +673,7 @@ func doCityStatusJSON(
 	if code != 0 {
 		return code
 	}
-	return doCityStatusJSONWithDiagnosticAndSnapshot(sp, cfg, cityPath, store, diagnostic, loadStatusSessionSnapshot(cityPath, cfg, cliSessionStore(store, cfg, cityPath), stderr), stdout, stderr)
+	return doCityStatusJSONWithDiagnosticAndSnapshot(sp, cfg, cityPath, store, diagnostic, loadStatusSessionSnapshot(cityPath, cfg, cliSessionStore(store, cfg, cityPath), stderr), nil, stdout, stderr)
 }
 
 func doCityStatusJSONWithDiagnosticAndSnapshot(
@@ -616,9 +683,11 @@ func doCityStatusJSONWithDiagnosticAndSnapshot(
 	store beads.Store,
 	diagnostic *beads.BeadsDiagnostic,
 	statusSnapshot *sessionBeadSnapshot,
+	outages []api.StoreOutage,
 	stdout, stderr io.Writer,
 ) int {
 	snapshot := collectCityStatusSnapshotFromStoreSnapshot(sp, cfg, cityPath, store, statusSnapshot, stderr)
+	addStoreOutages(&snapshot, outages, store)
 	snapshot.Beads = diagnostic
 	// Track session-snapshot degradation so we can emit the JSON payload AND
 	// signal the failure via exit code. Restores the pre-#2005 contract that

@@ -222,15 +222,6 @@ export const zCityGetResponse = z.object({
     version: z.string().optional()
 });
 
-export const zCityInfo = z.object({
-    error: z.string().optional(),
-    name: z.string(),
-    path: z.string(),
-    phases_completed: z.array(z.string()).nullish(),
-    running: z.boolean(),
-    status: z.string().optional()
-});
-
 export const zCityLifecyclePayload = z.object({
     name: z.string(),
     path: z.string()
@@ -3064,6 +3055,23 @@ export const zStoreMaintenanceFailedPayload = z.object({
     error_msg: z.string(),
     snapshot_path: z.string().optional(),
     stage: z.string()
+});
+
+export const zStoreOutage = z.object({
+    last_error: z.string(),
+    path: z.string(),
+    since: z.iso.datetime(),
+    store: z.string()
+});
+
+export const zCityInfo = z.object({
+    error: z.string().optional(),
+    name: z.string(),
+    path: z.string(),
+    phases_completed: z.array(z.string()).nullish(),
+    running: z.boolean(),
+    status: z.string().optional(),
+    store_outages: z.array(zStoreOutage).nullish()
 });
 
 export const zSubmissionCapabilities = z.object({

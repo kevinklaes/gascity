@@ -1018,6 +1018,10 @@ func supervisorStatusWithOptions(stdout, stderr io.Writer, asJSON bool) int {
 	if pid > 0 {
 		ownership = supervisorDetermineUnitOwnership(pid)
 	}
+	var outages []cityStoreOutage
+	if running {
+		outages = supervisorStoreOutages()
+	}
 	if asJSON {
 		payload := map[string]any{
 			"schema_version": "1",
@@ -1043,11 +1047,19 @@ func supervisorStatusWithOptions(stdout, stderr io.Writer, asJSON bool) int {
 				payload["supervisor_unit"] = ownership.Unit
 			}
 		}
+		if len(outages) > 0 {
+			payload["store_outages"] = outages
+		}
 		if err := writeCLIJSONLine(stdout, payload); err != nil {
 			return 1
 		}
 		return 0
 	}
+	defer func() {
+		for _, outage := range outages {
+			fmt.Fprintln(stdout, storeOutageLine(outage.City+"/", outage.StoreOutage)) //nolint:errcheck // best-effort stdout
+		}
+	}()
 	switch {
 	case pid > 0:
 		fmt.Fprintf(stdout, "Supervisor is running (PID %d)\n", pid) //nolint:errcheck

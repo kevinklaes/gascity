@@ -551,6 +551,7 @@ export type CityInfo = {
     phases_completed?: Array<string> | null;
     running: boolean;
     status?: string;
+    store_outages?: Array<StoreOutage> | null;
 };
 
 export type CityLifecyclePayload = {
@@ -5157,6 +5158,25 @@ export type StoreMaintenanceFailedPayload = {
     error_msg: string;
     snapshot_path?: string;
     stage: string;
+};
+
+export type StoreOutage = {
+    /**
+     * One line about the last call without an answer.
+     */
+    last_error: string;
+    /**
+     * The store's folder.
+     */
+    path: string;
+    /**
+     * Start of the first call without an answer.
+     */
+    since: string;
+    /**
+     * Name of the rig, or city for the city's own store.
+     */
+    store: string;
 };
 
 export type SubmissionCapabilities = {

@@ -1560,6 +1560,15 @@
           },
           "status": {
             "type": "string"
+          },
+          "store_outages": {
+            "items": {
+              "$ref": "#/components/schemas/StoreOutage"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
           }
         },
         "required": [
@@ -12200,6 +12209,35 @@
           "stage",
           "error_msg",
           "duration_s"
+        ],
+        "type": "object"
+      },
+      "StoreOutage": {
+        "additionalProperties": false,
+        "properties": {
+          "last_error": {
+            "description": "One line about the last call without an answer.",
+            "type": "string"
+          },
+          "path": {
+            "description": "The store's folder.",
+            "type": "string"
+          },
+          "since": {
+            "description": "Start of the first call without an answer.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "store": {
+            "description": "Name of the rig, or city for the city's own store.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "store",
+          "path",
+          "since",
+          "last_error"
         ],
         "type": "object"
       },

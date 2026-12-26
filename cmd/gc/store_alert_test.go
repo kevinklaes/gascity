@@ -208,6 +208,7 @@ func TestStoreAlertIsRetried(t *testing.T) {
 			f.call("", false)
 			f.pass(5 * time.Minute)
 			f.check(f.ctx)
+			waitFor(t, "the failure to be logged", func() bool { return strings.Contains(f.log.String(), "not delivered") })
 			time.Sleep(10 * f.retryInterval)
 			if got := strings.Count(f.log.String(), "not delivered"); got != 1 {
 				t.Fatalf("failure logged %d times, want once:\n%s", got, f.log.String())
@@ -392,6 +393,10 @@ func TestStoreAlertWhileTheCityStarts(t *testing.T) {
 	start()
 	a.check(ctx)
 	waitFor(t, "the message", func() bool { return c.sp.CountCalls("Nudge", session) == 1 })
+	listed := cities.ListCities()
+	if len(listed) != 1 || len(listed[0].StoreOutages) != 1 || listed[0].StoreOutages[0].Store != "city" {
+		t.Fatalf("cities = %+v, want the outage of a city that can't start", listed)
+	}
 	if got := c.bdCalls(""); got != 0 {
 		t.Fatalf("the alert made %d bd calls", got)
 	}

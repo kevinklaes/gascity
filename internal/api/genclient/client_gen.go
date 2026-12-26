@@ -1422,12 +1422,13 @@ type CityGetResponse struct {
 
 // CityInfo defines model for CityInfo.
 type CityInfo struct {
-	Error           *string   `json:"error,omitempty"`
-	Name            string    `json:"name"`
-	Path            string    `json:"path"`
-	PhasesCompleted *[]string `json:"phases_completed,omitempty"`
-	Running         bool      `json:"running"`
-	Status          *string   `json:"status,omitempty"`
+	Error           *string        `json:"error,omitempty"`
+	Name            string         `json:"name"`
+	Path            string         `json:"path"`
+	PhasesCompleted *[]string      `json:"phases_completed,omitempty"`
+	Running         bool           `json:"running"`
+	Status          *string        `json:"status,omitempty"`
+	StoreOutages    *[]StoreOutage `json:"store_outages,omitempty"`
 }
 
 // CityLifecyclePayload defines model for CityLifecyclePayload.
@@ -5292,6 +5293,21 @@ type StoreMaintenanceFailedPayload struct {
 	ErrorMsg     string  `json:"error_msg"`
 	SnapshotPath *string `json:"snapshot_path,omitempty"`
 	Stage        string  `json:"stage"`
+}
+
+// StoreOutage defines model for StoreOutage.
+type StoreOutage struct {
+	// LastError One line about the last call without an answer.
+	LastError string `json:"last_error"`
+
+	// Path The store's folder.
+	Path string `json:"path"`
+
+	// Since Start of the first call without an answer.
+	Since time.Time `json:"since"`
+
+	// Store Name of the rig, or city for the city's own store.
+	Store string `json:"store"`
 }
 
 // SubmissionCapabilities defines model for SubmissionCapabilities.

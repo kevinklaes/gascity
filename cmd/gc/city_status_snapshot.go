@@ -74,6 +74,7 @@ type cityStatusSnapshot struct {
 	Partial           bool
 	PartialErrors     []string
 	Summary           StatusSummaryJSON
+	StoreOutages      []api.StoreOutage
 }
 
 type cityStatusAgentRow struct {
@@ -460,6 +461,9 @@ func cityStatusJSONFromSnapshot(snapshot cityStatusSnapshot, summary StatusSumma
 	if !snapshot.Controller.Running {
 		signals = append(signals, "controller_not_running")
 	}
+	if len(snapshot.StoreOutages) > 0 {
+		signals = append(signals, "store_silent")
+	}
 	// A running count of zero is a fact about the agents only when the probe
 	// answered for all of them. During partial status the count is zero
 	// because nothing was observed, so no_agents_running reports a live city
@@ -501,6 +505,7 @@ func cityStatusJSONFromSnapshot(snapshot cityStatusSnapshot, summary StatusSumma
 		Agents:            agents,
 		Rigs:              rigs,
 		Summary:           summary,
+		StoreOutages:      snapshot.StoreOutages,
 	}
 }
 
@@ -563,6 +568,9 @@ func agentSummaryLine(running, total int, partial bool) string {
 }
 
 func renderCityStatusText(snapshot cityStatusSnapshot, dops drainOps, stdout io.Writer) {
+	for _, outage := range snapshot.StoreOutages {
+		fmt.Fprintln(stdout, storeOutageLine("", outage)) //nolint:errcheck // best-effort stdout
+	}
 	fmt.Fprintf(stdout, "%s  %s\n", snapshot.CityName, snapshot.CityPath)                //nolint:errcheck // best-effort stdout
 	fmt.Fprintf(stdout, "  Controller: %s\n", controllerStatusLine(snapshot.Controller)) //nolint:errcheck // best-effort stdout
 	if snapshot.EffectiveAPIURL != "" {

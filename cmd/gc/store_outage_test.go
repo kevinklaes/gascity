@@ -3,13 +3,20 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/api"
 	"github.com/gastownhall/gascity/internal/beads"
 )
 
@@ -178,5 +185,119 @@ func TestStoreOutageEndsScaleCheck(t *testing.T) {
 	}
 	if _, err := os.Stat(ran); err == nil {
 		t.Fatal("the refused scale check ran")
+	}
+}
+
+// serveCities answers /v0/cities the way the supervisor does, and points the
+// status commands at it.
+func serveCities(t *testing.T, cities *cityRegistry) {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v0/cities" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		items := cities.ListCities()
+		json.NewEncoder(w).Encode(map[string]any{"items": items, "total": len(items)}) //nolint:errcheck // test server
+	}))
+	t.Cleanup(server.Close)
+	host, port, err := net.SplitHostPort(strings.TrimPrefix(server.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	number, err := strconv.Atoi(port)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GC_HOME", t.TempDir())
+	oldURL, oldAlive := effectiveAPIBaseURLHook, supervisorAliveHook
+	effectiveAPIBaseURLHook = func() (string, error) { return "http://" + net.JoinHostPort(host, strconv.Itoa(number)), nil }
+	supervisorAliveHook = func() int { return os.Getpid() }
+	t.Cleanup(func() { effectiveAPIBaseURLHook, supervisorAliveHook = oldURL, oldAlive })
+}
+
+func TestStoreOutageInStatus(t *testing.T) {
+	t.Setenv("GC_SESSION", "fake")
+	watch := enableStoreWatch(t)
+	c := newStubStoreCity(t, stubStoreBD(t), "alpha", "one")
+	cities := newCityRegistry()
+	cities.BatchUpdate(func(_ map[string]*managedCity, status map[string]cityInitProgress, _ map[string]*initFailRecord, _ map[string]*panicRecord) {
+		status[c.path] = cityInitProgress{name: "alpha", status: "starting_bead_store"}
+	})
+	serveCities(t, cities)
+
+	status := func(asJSON bool) string {
+		t.Helper()
+		var stdout, stderr strings.Builder
+		began := time.Now()
+		cmdCityStatus([]string{c.path}, asJSON, &stdout, &stderr)
+		if took := time.Since(began); took > 5*time.Second {
+			t.Errorf("gc status took %s; stderr: %s", took, stderr.String())
+		}
+		return stdout.String()
+	}
+	healthy := status(false)
+	if strings.Contains(healthy, "not answered") || len(supervisorStoreOutages()) != 0 {
+		t.Fatalf("a healthy city shows an outage:\n%s", healthy)
+	}
+
+	c.hang("")
+	c.hang("one")
+	for rig, dir := range map[string]string{"": c.path, "one": c.rigPath("one")} {
+		env := map[string]string{"BEADS_DIR": c.store(rig), "GC_CITY_PATH": c.path, "GC_RIG": rig}
+		if _, err := beads.ExecCommandRunnerWithEnv(env)(dir, "bd", "list"); err == nil {
+			t.Fatal("the stub should hang")
+		}
+	}
+	waitFor(t, "both stores to be refused", func() bool { return len(silentStores(watch)) == len("city,one") })
+	if got := supervisorStoreOutages(); len(got) != 0 {
+		t.Fatalf("shown before it was announced: %+v", got)
+	}
+	for _, outage := range watch.Outages() {
+		watch.MarkAnnounced(outage)
+	}
+
+	text := status(false)
+	lines := strings.SplitN(text, "\n", 3)
+	if len(lines) < 3 || !strings.HasPrefix(lines[0], "Store city: bd has not answered since ") ||
+		!strings.HasPrefix(lines[1], "Store one: bd has not answered since ") || !strings.Contains(text, "bd list timed out after 1s") {
+		t.Fatalf("gc status =\n%s", text)
+	}
+	var decoded struct {
+		Partial      bool              `json:"partial"`
+		StoreOutages []api.StoreOutage `json:"store_outages"`
+	}
+	if err := json.Unmarshal([]byte(status(true)), &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if !decoded.Partial || len(decoded.StoreOutages) != 2 || decoded.StoreOutages[0].Path != c.store("") || decoded.StoreOutages[0].Since.IsZero() {
+		t.Fatalf("gc status --json = %+v", decoded)
+	}
+	if got := supervisorStoreOutages(); len(got) != 2 || got[0].City != "alpha" || got[1].Store != "one" {
+		t.Fatalf("supervisor status = %+v", got)
+	}
+
+	c.answer("")
+	c.answer("one")
+	waitFor(t, "the recovery", func() bool { return len(watch.Outages()) == 0 })
+	if got := status(false); got != healthy {
+		t.Fatalf("gc status after the recovery =\n%s\nwant as before the outage:\n%s", got, healthy)
+	}
+	if got := supervisorStoreOutages(); len(got) != 0 {
+		t.Fatalf("still shown after the recovery: %+v", got)
+	}
+}
+
+func TestStoreOutageStatusHonorsAPISwitch(t *testing.T) {
+	old := effectiveAPIBaseURLHook
+	t.Cleanup(func() { effectiveAPIBaseURLHook = old })
+	effectiveAPIBaseURLHook = func() (string, error) {
+		t.Error("the supervisor was asked although GC_NO_API is set")
+		return "", context.Canceled
+	}
+	t.Setenv("GC_NO_API", "1")
+	if got := supervisorStoreOutages(); got != nil {
+		t.Fatalf("outages = %+v", got)
 	}
 }
