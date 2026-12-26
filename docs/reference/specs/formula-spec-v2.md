@@ -685,9 +685,10 @@ participates.
 
 `[steps.check]` wraps a step in an inline run/check verification loop:
 after each iteration closes, the orchestrator runs the configured script.
-Exit 0 closes the step; an infrastructure outcome — exit 75, or the narrow
-stderr fallback described below — re-runs the script without spending an
-attempt; any other nonzero exit is a "not yet" verdict that spawns the next
+Exit 0 closes the step; exit 118 means "not yet" and has the script asked
+again later without spending an attempt; an infrastructure outcome — exit 75,
+or the narrow stderr fallback described below — re-runs the script without
+spending an attempt; any other nonzero exit is a failure that spawns the next
 iteration while budget remains, and exhaustion closes the step as failed.
 
 | Key | Purpose |
@@ -740,7 +741,7 @@ The step `timeout` applies as a general bound on the check script; a
 `assignee`, or `retry`.
 
 **Infrastructure outcomes — exit 75.** A check script reports two different
-things with a nonzero exit: "the thing I verify is not true yet" (a verdict),
+things with a nonzero exit: "the thing I verify is not true" (a verdict),
 and "I could not reach the infrastructure I need in order to tell" (a blind
 read). Only the first should cost an attempt. A blind read that is counted as
 a verdict spends the step's budget on a question the script never answered.
@@ -754,8 +755,9 @@ that run as an infrastructure outcome rather than a verdict:
 |---|---|---|
 | `0` | Pass — the step closes | n/a |
 | `75` | Infrastructure unreachable; the check produced no verdict | **No** — re-run attempt-free |
+| `118` | Not yet; the check has no answer so far. Wins over any string on stderr | **No** — asked again after at least 30 s |
 | any other nonzero carrying a typed infrastructure string on stderr | Infrastructure unreachable, via the stderr fallback below | **No** — re-run attempt-free |
-| any other nonzero | Fail — the verdict is "not yet" | Yes |
+| any other nonzero | Fail | Yes |
 
 Attempt-free re-runs are themselves bounded by a separate infrastructure
 budget, so a script that exits 75 forever still terminates; it just does not
@@ -772,12 +774,21 @@ typed infrastructure error strings on **stderr**
 matched only against stderr, and is not a stable interface — a script that
 needs this behavior should exit 75.
 
-Scope (non-normative for other lanes): this reclassification is applied by
-the ralph check lane described in this section. The other condition
-consumers — trigger conditions, hybrid dispatch, and `gc converge` — still
-read a nonzero gate as a genuine verdict. Each lane opts in separately,
-because "re-run without cost" only means something where there is an attempt
-budget to protect.
+**Not yet — exit 118.** A check that depends on something slow should not wait
+for it in the foreground, because the control dispatcher serves nothing else
+while a script runs. It asks once and exits 118. The step stays open, the
+dispatcher goes on with other work, and the script is asked again no sooner
+than 30 s after that answer. The orchestrator sets no limit on how often a
+script may answer "not yet", so the script keeps its own deadline, outside its
+process, and ends with a pass or a failure; `check.timeout` bounds one ask, not
+the whole wait. An orchestrator without this feature reads 118 as a failure.
+
+Scope (non-normative for other lanes): this reclassification and the "not yet"
+answer are applied by the ralph check lane described in this section. The
+other condition consumers — trigger conditions, hybrid dispatch, and
+`gc converge` — still read a nonzero gate, 118 included, as a genuine verdict.
+Each lane opts in separately, because "re-run without cost" only means
+something where there is an attempt budget to protect.
 
 ### 3.2. Retry
 

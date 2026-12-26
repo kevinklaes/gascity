@@ -69,6 +69,11 @@ func processRalphCheck(store beads.Store, bead beads.Bead, opts ProcessOptions) 
 	if err != nil {
 		return ControlResult{}, err
 	}
+	// "Not yet" is a deliberate answer, so it is read before the stderr of the
+	// run is, and before anything is recorded.
+	if convergence.IsNotYet(result) {
+		return ControlResult{}, newCheckNotYetError(bead.ID, attempt, result)
+	}
 	// A gate that ran but could not see its infrastructure (ga-pqlgh: bd/gc
 	// reads blinded by the gate sandbox) exits nonzero and would otherwise be
 	// indistinguishable from a real verdict. Normalize it to GateError so it
@@ -346,7 +351,7 @@ func runRalphCheck(store beads.Store, bead, subject beads.Bead, attempt int, opt
 		MoleculeDir: moleculeDir,
 		ArtifactDir: artifactDir,
 	}, timeout, 0)
-	opts.tracef("ralph check-done bead=%s outcome=%s dur=%s", bead.ID, result.Outcome, result.Duration)
+	opts.tracef("ralph check-done bead=%s outcome=%s exit=%s dur=%s", bead.ID, result.Outcome, formatGateExitCode(result.ExitCode), result.Duration)
 	return result, nil
 }
 

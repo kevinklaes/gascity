@@ -280,15 +280,19 @@ func evaluateRetryAttempt(store beads.Store, bead, attempt beads.Bead, _ int, op
 
 // evaluateRalphIteration propagates the iteration's non-gc metadata onto the
 // ralph control, reloads the control so the check sees the updated values, and
-// runs the check script. A GatePass closes the control; anything else spawns
-// the next iteration or exhausts.
+// runs the check script. A GatePass closes the control. A "not yet" answer
+// returns a CheckNotYetError, which leaves the control open and spends nothing.
+// Anything else spawns the next iteration or exhausts.
 func evaluateRalphIteration(store beads.Store, bead, iteration beads.Bead, iterationNum int, opts ProcessOptions) (attemptEvaluation, error) {
 	// Propagate non-gc metadata from the iteration to the ralph control BEFORE
 	// running the check. This makes the iteration's output (e.g.,
 	// review.verdict) visible on the ralph bead for check scripts that read
-	// $GC_BEAD_ID metadata.
-	if err := propagateRetrySubjectMetadata(store, bead.ID, iteration); err != nil {
-		return attemptEvaluation{}, fmt.Errorf("%s: propagating iteration metadata: %w", bead.ID, err)
+	// $GC_BEAD_ID metadata. A check that is asked repeatedly about the same
+	// iteration finds the values already there and writes nothing.
+	if !hasNonGCMetadataOf(bead, iteration) {
+		if err := propagateRetrySubjectMetadata(store, bead.ID, iteration); err != nil {
+			return attemptEvaluation{}, fmt.Errorf("%s: propagating iteration metadata: %w", bead.ID, err)
+		}
 	}
 	// Reload the control bead after propagation so the check sees updated values.
 	reloaded, err := store.Get(bead.ID)
@@ -301,6 +305,9 @@ func evaluateRalphIteration(store beads.Store, bead, iteration beads.Bead, itera
 	if err != nil {
 		return attemptEvaluation{}, fmt.Errorf("%s: running check: %w", bead.ID, err)
 	}
+	if convergence.IsNotYet(checkResult) {
+		return attemptEvaluation{}, newCheckNotYetError(bead.ID, iterationNum, checkResult)
+	}
 	eval := attemptEvaluation{logOutcome: checkResult.Outcome, logDetail: checkResult.Stderr}
 	if checkResult.Outcome == convergence.GatePass {
 		eval.disposition = attemptPass
@@ -308,6 +315,20 @@ func evaluateRalphIteration(store beads.Store, bead, iteration beads.Bead, itera
 		eval.disposition = attemptContinue
 	}
 	return eval, nil
+}
+
+// hasNonGCMetadataOf reports whether control already carries every non-gc
+// metadata pair of iteration. A missing key differs from an empty value.
+func hasNonGCMetadataOf(control, iteration beads.Bead) bool {
+	for key, want := range iteration.Metadata {
+		if key == "" || strings.HasPrefix(key, beadmeta.Namespace) {
+			continue
+		}
+		if got, ok := control.Metadata[key]; !ok || got != want {
+			return false
+		}
+	}
+	return true
 }
 
 func ensureBlockingDependency(store beads.Store, issueID, dependsOnID string) error {
