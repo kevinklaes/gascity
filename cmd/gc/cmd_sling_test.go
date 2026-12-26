@@ -4704,9 +4704,6 @@ title = "Do work"
 	deps.Store = &refusingGraphStore{MemStore: beads.NewMemStoreFrom(1, []beads.Bead{
 		{ID: "BL-42", Title: "Work", Type: "task", Status: "open"},
 	}, nil)}
-	prev := molecule.IsGraphApplyEnabled()
-	molecule.SetGraphApplyEnabled(true)
-	t.Cleanup(func() { molecule.SetGraphApplyEnabled(prev) })
 	now := time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)
 	deps.GraphSettle = molecule.SettleOptions{
 		Now: func() time.Time { return now },

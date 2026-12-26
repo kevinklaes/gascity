@@ -313,9 +313,7 @@ func settleLaunch(t *testing.T, store *settleStore) (*Result, *settleClock, erro
 	if store.MemStore == nil {
 		store.MemStore = beads.NewMemStore()
 	}
-	prev := IsGraphApplyEnabled()
-	SetGraphApplyEnabled(true)
-	t.Cleanup(func() { SetGraphApplyEnabled(prev) })
+	enableGraphApply(t)
 	clock := &settleClock{}
 	result, err := Instantiate(context.Background(), store, settleRecipe(), Options{Settle: clock.options()})
 	return result, clock, err
@@ -789,9 +787,7 @@ func TestInstantiateAddsNoStoreCallsToAnsweredCreate(t *testing.T) {
 
 func TestInstantiateStopsWaitingWhenCanceled(t *testing.T) {
 	store := &settleStore{t: t, MemStore: beads.NewMemStore(), answers: []settleAnswer{{err: errSettleBusy}}}
-	prev := IsGraphApplyEnabled()
-	SetGraphApplyEnabled(true)
-	t.Cleanup(func() { SetGraphApplyEnabled(prev) })
+	enableGraphApply(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	_, err := Instantiate(ctx, store, settleRecipe(), Options{Settle: (&settleClock{}).options()})

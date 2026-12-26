@@ -78,9 +78,7 @@ func graphSettleTestDeps(t *testing.T, store *unansweredGraphStore) SlingDeps {
 	formulaDir := t.TempDir()
 	writeGraphV2ConvoyFormula(t, formulaDir)
 	deps := testDeps(graphV2SlingTestConfig(t, formulaDir), runtime.NewFake(), newFakeRunner().run)
-	prev := molecule.IsGraphApplyEnabled()
-	molecule.SetGraphApplyEnabled(true)
-	t.Cleanup(func() { molecule.SetGraphApplyEnabled(prev) })
+	enableGraphApply(t)
 	deps.CityPath = t.TempDir()
 	deps.Store = store
 	now := time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)

@@ -217,6 +217,14 @@ func sweepOrphanSlingPIDPrefixedDirs(root, prefix string) {
 	}
 }
 
+// enableGraphApply turns on batch graph creation until the test ends.
+func enableGraphApply(t *testing.T) {
+	t.Helper()
+	prev := molecule.IsGraphApplyEnabled()
+	molecule.SetGraphApplyEnabled(true)
+	t.Cleanup(func() { molecule.SetGraphApplyEnabled(prev) })
+}
+
 // --- Pure helper tests ---
 
 func TestBuildSlingCommandSling(t *testing.T) {
