@@ -29,6 +29,9 @@ type settleAnswer struct {
 	afterLookups int
 	// withNextCreate delays the write until the next graph create arrives.
 	withNextCreate bool
+	// atSingleCreate delays the write until that bead of the one-by-one
+	// fallback is about to be created. Zero doesn't delay it.
+	atSingleCreate int
 	// restAfterLookups writes the beads left out by nodes that many root
 	// lookups later. Zero never writes them.
 	restAfterLookups int
@@ -42,6 +45,7 @@ type settleWrite struct {
 	ids        map[string]string
 	upTo       int
 	atLookup   int
+	atCreate   int
 	afterWrite func(ids map[string]string)
 }
 
@@ -56,11 +60,13 @@ type settleStore struct {
 	lookups   int
 	waiting   []settleWrite
 	nextApply []settleWrite
+	fallback  []settleWrite
 	// liveAtApply records the open roots seen by each graph create.
 	liveAtApply [][]string
 
 	lookupErr func(lookup int) error
 	createErr func(create int) error
+	updateErr func(update int) error
 	closeErr  error
 }
 
@@ -93,10 +99,12 @@ func (s *settleStore) ApplyGraphPlan(_ context.Context, plan *beads.GraphApplyPl
 	if upTo < 0 {
 		upTo = len(plan.Nodes)
 	}
-	w := settleWrite{plan: plan, ids: map[string]string{}, upTo: upTo, atLookup: s.lookups + answer.afterLookups, afterWrite: answer.afterWrite}
+	w := settleWrite{plan: plan, ids: map[string]string{}, upTo: upTo, atLookup: s.lookups + answer.afterLookups, atCreate: answer.atSingleCreate, afterWrite: answer.afterWrite}
 	switch {
 	case answer.withNextCreate:
 		s.nextApply = append(s.nextApply, w)
+	case answer.atSingleCreate > 0:
+		s.fallback = append(s.fallback, w)
 	case answer.afterLookups > 0:
 		s.waiting = append(s.waiting, w)
 	default:
@@ -167,12 +175,27 @@ func (s *settleStore) List(query beads.ListQuery) ([]beads.Bead, error) {
 
 func (s *settleStore) Create(b beads.Bead) (beads.Bead, error) {
 	s.calls = append(s.calls, "create")
+	for _, w := range s.fallback {
+		if w.atCreate == s.count("create") {
+			s.write(w)
+		}
+	}
 	if s.createErr != nil {
 		if err := s.createErr(s.count("create")); err != nil {
 			return beads.Bead{}, err
 		}
 	}
 	return s.MemStore.Create(b)
+}
+
+func (s *settleStore) Update(id string, opts beads.UpdateOpts) error {
+	s.calls = append(s.calls, "update")
+	if s.updateErr != nil {
+		if err := s.updateErr(s.count("update")); err != nil {
+			return err
+		}
+	}
+	return s.MemStore.Update(id, opts)
 }
 
 func (s *settleStore) CloseAll(ids []string, metadata map[string]string) (int, error) {
@@ -185,7 +208,7 @@ func (s *settleStore) CloseAll(ids []string, metadata map[string]string) (int, e
 
 func (s *settleStore) open() []beads.Bead {
 	s.t.Helper()
-	open, err := s.MemStore.ListOpen()
+	open, err := s.ListOpen()
 	if err != nil {
 		s.t.Fatal(err)
 	}
@@ -205,9 +228,38 @@ func (s *settleStore) liveRootIDs() []string {
 
 func (s *settleStore) setStatus(id, status string) {
 	s.t.Helper()
-	if err := s.Update(id, beads.UpdateOpts{Status: &status}); err != nil {
+	if err := s.MemStore.Update(id, beads.UpdateOpts{Status: &status}); err != nil {
 		s.t.Fatal(err)
 	}
+}
+
+// requireOnlyMarkedFailed checks that every root of the launch except kept is
+// closed with a molecule_failed mark, and returns how many there are.
+func (s *settleStore) requireOnlyMarkedFailed(kept string) int {
+	s.t.Helper()
+	roots, err := s.MemStore.List(beads.ListQuery{
+		Metadata:      map[string]string{beadmeta.Graphv2RootKeyMetadataKey: settleTestRootKey},
+		IncludeClosed: true,
+		TierMode:      beads.TierBoth,
+	})
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	others := 0
+	for _, root := range roots {
+		failed := root.Metadata[beadmeta.MoleculeFailedMetadataKey] == "true"
+		if root.ID == kept {
+			if failed {
+				s.t.Errorf("kept root %s is marked molecule_failed", root.ID)
+			}
+			continue
+		}
+		others++
+		if root.Status != "closed" || !failed {
+			s.t.Errorf("root %s is %s with molecule_failed=%t, want closed and marked", root.ID, root.Status, failed)
+		}
+	}
+	return others
 }
 
 // settleClock replaces the clock, so a wait of minutes takes no time.
@@ -255,7 +307,7 @@ func settleRecipe() *formula.Recipe {
 	}
 }
 
-func settleLaunch(t *testing.T, store *settleStore) (*Result, error, *settleClock) { //nolint:revive // the error is what most callers look at next to the result
+func settleLaunch(t *testing.T, store *settleStore) (*Result, *settleClock, error) {
 	t.Helper()
 	store.t = t
 	if store.MemStore == nil {
@@ -266,7 +318,7 @@ func settleLaunch(t *testing.T, store *settleStore) (*Result, error, *settleCloc
 	t.Cleanup(func() { SetGraphApplyEnabled(prev) })
 	clock := &settleClock{}
 	result, err := Instantiate(context.Background(), store, settleRecipe(), Options{Settle: clock.options()})
-	return result, err, clock
+	return result, clock, err
 }
 
 func requireOneRoot(t *testing.T, store *settleStore, result *Result) {
@@ -325,7 +377,7 @@ func TestInstantiateAdoptsGraphWrittenByUnansweredCreate(t *testing.T) {
 			}
 			store.answers = []settleAnswer{tt.answer}
 
-			result, err, clock := settleLaunch(t, store)
+			result, clock, err := settleLaunch(t, store)
 			if err != nil {
 				t.Fatalf("Instantiate: %v", err)
 			}
@@ -351,7 +403,7 @@ func TestInstantiateFailsWhenStoreRefusesEveryCreate(t *testing.T) {
 		answers:   []settleAnswer{{err: errSettleBusy}},
 		createErr: func(int) error { return errSettleBusy },
 	}
-	result, err, clock := settleLaunch(t, store)
+	result, clock, err := settleLaunch(t, store)
 	if err == nil {
 		t.Fatalf("Instantiate = %+v, want an error", result)
 	}
@@ -380,7 +432,7 @@ func TestInstantiateClosesBeadsOfFailedSequentialCreate(t *testing.T) {
 			return nil
 		},
 	}
-	_, err, _ := settleLaunch(t, store)
+	_, _, err := settleLaunch(t, store)
 	if err == nil || !strings.Contains(err.Error(), settleTestRootKey) {
 		t.Fatalf("Instantiate error = %v, want one that names the root key", err)
 	}
@@ -392,9 +444,107 @@ func TestInstantiateClosesBeadsOfFailedSequentialCreate(t *testing.T) {
 	}
 }
 
+func TestInstantiateDoesNotAdoptFailedSequentialCreate(t *testing.T) {
+	store := &settleStore{
+		answers: []settleAnswer{{err: errSettleTimeout}},
+		// The third update activates the last bead, so all of them exist.
+		updateErr: func(update int) error {
+			if update == 3 {
+				return errSettleTimeout
+			}
+			return nil
+		},
+	}
+	result, _, err := settleLaunch(t, store)
+	if err == nil || !strings.Contains(err.Error(), settleTestRootKey) {
+		t.Fatalf("Instantiate = %+v, %v, want an error that names the root key", result, err)
+	}
+	if create, update := store.count("create"), store.count("update"); create != 3 || update != 3 {
+		t.Fatalf("single creates = %d and updates = %d, want 3 and 3", create, update)
+	}
+	if open := store.open(); len(open) != 0 {
+		t.Errorf("open beads = %+v, want none", open)
+	}
+	if closed := store.requireOnlyMarkedFailed(""); closed != 1 {
+		t.Errorf("closed roots = %d, want 1", closed)
+	}
+}
+
+func TestInstantiateDoesNotAdoptHalfWiredRoot(t *testing.T) {
+	var halfWired string
+	store := &settleStore{MemStore: beads.NewMemStore()}
+	store.answers = []settleAnswer{
+		{nodes: -1, err: errSettleTimeout, afterWrite: func(ids map[string]string) {
+			halfWired = ids["wf"]
+			if err := store.SetMetadata(ids["wf.plan"], beadmeta.InstantiatingMetadataKey, "true"); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{nodes: -1},
+	}
+	result, clock, err := settleLaunch(t, store)
+	if err != nil {
+		t.Fatalf("Instantiate: %v", err)
+	}
+	requireOneRoot(t, store, result)
+	if result.RootID == halfWired {
+		t.Errorf("adopted the half-wired root %s", halfWired)
+	}
+	if closed := store.requireOnlyMarkedFailed(result.RootID); closed != 1 {
+		t.Errorf("closed roots = %d, want 1", closed)
+	}
+	if clock.slept != graphSettleWait {
+		t.Errorf("slept %s, want the full wait, %s", clock.slept, graphSettleWait)
+	}
+}
+
+func TestInstantiateFallsBackAfterTwoUnansweredCreates(t *testing.T) {
+	tests := []struct {
+		name string
+		// lateAt is the single create at which the second graph lands.
+		lateAt     int
+		wantClosed int
+	}{
+		{name: "nothing written"},
+		{name: "second graph lands before the fallback's root", lateAt: 1, wantClosed: 1},
+		{name: "second graph lands after the fallback's root", lateAt: 3, wantClosed: 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			second := settleAnswer{err: errSettleTimeout}
+			lateRoot := ""
+			if tt.lateAt > 0 {
+				second.nodes, second.atSingleCreate = -1, tt.lateAt
+				second.afterWrite = func(ids map[string]string) { lateRoot = ids["wf"] }
+			}
+			store := &settleStore{answers: []settleAnswer{{err: errSettleBusy}, second}}
+			result, _, err := settleLaunch(t, store)
+			if err != nil {
+				t.Fatalf("Instantiate: %v", err)
+			}
+			requireOneRoot(t, store, result)
+			if keptLate := result.RootID == lateRoot; keptLate != (tt.lateAt == 1) {
+				t.Errorf("kept root %s with late root %q, want the oldest", result.RootID, lateRoot)
+			}
+			if apply, create := store.count("apply"), store.count("create"); apply != 2 || create != 3 {
+				t.Errorf("graph creates = %d and single creates = %d, want 2 and 3", apply, create)
+			}
+			if closed := store.requireOnlyMarkedFailed(result.RootID); closed != tt.wantClosed {
+				t.Errorf("closed roots = %d, want %d", closed, tt.wantClosed)
+			}
+			if tt.wantClosed == 0 && store.count("close") != 0 {
+				t.Errorf("closes = %d, want 0", store.count("close"))
+			}
+			if open := store.open(); len(open) != 3 {
+				t.Errorf("open beads = %d, want only the 3 of the kept run", len(open))
+			}
+		})
+	}
+}
+
 func TestInstantiateCreatesAgainAfterFullWaitWithoutRoot(t *testing.T) {
 	store := &settleStore{answers: []settleAnswer{{err: errSettleBusy}, {nodes: -1}}}
-	result, err, clock := settleLaunch(t, store)
+	result, clock, err := settleLaunch(t, store)
 	if err != nil {
 		t.Fatalf("Instantiate: %v", err)
 	}
@@ -420,7 +570,7 @@ func TestInstantiateRepeatsFailedLookupBeforeAnyCreate(t *testing.T) {
 			return nil
 		},
 	}
-	result, err, _ := settleLaunch(t, store)
+	result, _, err := settleLaunch(t, store)
 	if err != nil {
 		t.Fatalf("Instantiate: %v", err)
 	}
@@ -436,7 +586,7 @@ func TestInstantiateStopsWhenLookupsNeverWork(t *testing.T) {
 		answers:   []settleAnswer{{err: errSettleBusy}},
 		lookupErr: func(int) error { return lookupErr },
 	}
-	_, err, clock := settleLaunch(t, store)
+	_, clock, err := settleLaunch(t, store)
 	var unsettled *UnsettledGraphError
 	if !errors.As(err, &unsettled) {
 		t.Fatalf("Instantiate error = %v, want UnsettledGraphError", err)
@@ -457,13 +607,16 @@ func TestInstantiateStopsWhenLookupsNeverWork(t *testing.T) {
 
 func TestInstantiateClosesIncompleteRootBeforeNextCreate(t *testing.T) {
 	store := &settleStore{answers: []settleAnswer{{nodes: 2, err: errSettleTimeout}, {nodes: -1}}}
-	result, err, clock := settleLaunch(t, store)
+	result, clock, err := settleLaunch(t, store)
 	if err != nil {
 		t.Fatalf("Instantiate: %v", err)
 	}
 	requireOneRoot(t, store, result)
 	if len(store.liveAtApply) != 2 || len(store.liveAtApply[1]) != 0 {
 		t.Errorf("live roots at each graph create = %v, want none at the second", store.liveAtApply)
+	}
+	if closed := store.requireOnlyMarkedFailed(result.RootID); closed != 1 {
+		t.Errorf("closed roots = %d, want 1", closed)
 	}
 	if open := store.open(); len(open) != 3 {
 		t.Errorf("open beads = %d, want only the 3 of the new run", len(open))
@@ -478,7 +631,7 @@ func TestInstantiateStopsWhenIncompleteRootCannotBeClosed(t *testing.T) {
 		answers:  []settleAnswer{{nodes: 2, err: errSettleTimeout}},
 		closeErr: errors.New("bd close: broken"),
 	}
-	_, err, _ := settleLaunch(t, store)
+	_, _, err := settleLaunch(t, store)
 	var unsettled *UnsettledGraphError
 	if !errors.As(err, &unsettled) {
 		t.Fatalf("Instantiate error = %v, want UnsettledGraphError", err)
@@ -522,7 +675,7 @@ func TestInstantiateKeepsOneOfTwoRoots(t *testing.T) {
 				{nodes: -1, withNextCreate: true, afterWrite: written(1), err: errSettleBusy},
 				{nodes: -1, afterWrite: written(2), err: tt.secondErr},
 			}
-			result, err, _ := settleLaunch(t, store)
+			result, _, err := settleLaunch(t, store)
 			if err != nil {
 				t.Fatalf("Instantiate: %v", err)
 			}
@@ -530,11 +683,52 @@ func TestInstantiateKeepsOneOfTwoRoots(t *testing.T) {
 			if result.RootID != rootOf[tt.wantRoot] {
 				t.Errorf("kept root %s, want %s, written by create %d", result.RootID, rootOf[tt.wantRoot], tt.wantRoot)
 			}
+			if closed := store.requireOnlyMarkedFailed(result.RootID); closed != 1 {
+				t.Errorf("closed roots = %d, want 1", closed)
+			}
 			if apply, create := store.count("apply"), store.count("create"); apply != 2 || create != 0 {
 				t.Errorf("graph creates = %d and single creates = %d, want 2 and 0", apply, create)
 			}
 			if open := store.open(); len(open) != 3 {
 				t.Errorf("open beads = %d, want only the 3 of the kept run", len(open))
+			}
+		})
+	}
+}
+
+func TestInstantiateStopsWhenDuplicateCannotBeClosed(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		secondErr error
+	}{
+		{name: "second create answered"},
+		{name: "both unanswered", secondErr: errSettleTimeout},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			closeErr := errors.New("bd close: broken")
+			var kept, duplicate string
+			store := &settleStore{closeErr: closeErr}
+			store.answers = []settleAnswer{
+				{nodes: -1, withNextCreate: true, err: errSettleBusy, afterWrite: func(ids map[string]string) { kept = ids["wf"] }},
+				{nodes: -1, err: tt.secondErr, afterWrite: func(ids map[string]string) { duplicate = ids["wf"] }},
+			}
+			_, _, err := settleLaunch(t, store)
+			var unsettled *UnsettledGraphError
+			if !errors.As(err, &unsettled) {
+				t.Fatalf("Instantiate error = %v, want UnsettledGraphError", err)
+			}
+			if len(unsettled.RootIDs) != 1 || unsettled.RootIDs[0] != duplicate || unsettled.KeptID != kept {
+				t.Errorf("error has roots %v and kept %q, want duplicate %s and kept %s", unsettled.RootIDs, unsettled.KeptID, duplicate, kept)
+			}
+			if !strings.Contains(err.Error(), duplicate) || !strings.Contains(err.Error(), kept) {
+				t.Errorf("error = %q, want it to name %s and %s", err, duplicate, kept)
+			}
+			wantCreateErr := errSettleBusy
+			if tt.secondErr != nil {
+				wantCreateErr = tt.secondErr
+			}
+			if !errors.Is(err, wantCreateErr) || !errors.Is(err, closeErr) {
+				t.Errorf("error = %v, want the create's and the close's answers in the chain", err)
 			}
 		})
 	}
@@ -548,7 +742,7 @@ func TestInstantiateReportsUncheckedDuplicate(t *testing.T) {
 		}
 		return nil
 	}
-	result, err, clock := settleLaunch(t, store)
+	result, clock, err := settleLaunch(t, store)
 	if err != nil {
 		t.Fatalf("Instantiate: %v", err)
 	}
@@ -568,7 +762,7 @@ func TestInstantiateReportsUncheckedDuplicate(t *testing.T) {
 
 func TestInstantiateDoesNotSettleRefusedPlan(t *testing.T) {
 	store := &settleStore{answers: []settleAnswer{{err: errors.New("bd create --graph: exit status 1: bd serve at https://bd.example answered 400 invalid_request: unknown dependency type")}}}
-	_, err, clock := settleLaunch(t, store)
+	_, clock, err := settleLaunch(t, store)
 	if err == nil {
 		t.Fatal("Instantiate error = nil, want the refusal")
 	}
@@ -579,7 +773,7 @@ func TestInstantiateDoesNotSettleRefusedPlan(t *testing.T) {
 
 func TestInstantiateAddsNoStoreCallsToAnsweredCreate(t *testing.T) {
 	store := &settleStore{answers: []settleAnswer{{nodes: -1}}}
-	result, err, clock := settleLaunch(t, store)
+	result, clock, err := settleLaunch(t, store)
 	if err != nil {
 		t.Fatalf("Instantiate: %v", err)
 	}

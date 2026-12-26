@@ -977,6 +977,40 @@ func TestProcessDrainReplayClosesFailedItemRootBeforeRecreate(t *testing.T) {
 	}
 }
 
+func TestProcessDrainReplaySkipsNewerClosedDuplicateItemRoot(t *testing.T) {
+	formulatest.EnableV2ForTest(t)
+	dir := t.TempDir()
+	writeDrainItemFormula(t, dir)
+	store, drain := seedDrainWorkflow(t)
+
+	if _, err := ProcessControl(store, drain, ProcessOptions{FormulaSearchPaths: []string{dir}}); err != nil {
+		t.Fatalf("ProcessControl(drain expand): %v", err)
+	}
+	manifest := mustDrainManifest(t, mustGetBead(t, store, drain.ID))
+	liveRootID := manifest.Rows[0].ItemRootID
+	// A launch that found two roots keeps one and closes the other like this.
+	duplicate, err := store.Create(beads.Bead{Title: "duplicate", Type: "task", Metadata: mustGetBead(t, store, liveRootID).Metadata})
+	if err != nil {
+		t.Fatalf("create duplicate item root: %v", err)
+	}
+	if err := updateMetadataAndClose(store, duplicate.ID, map[string]string{"gc.outcome": "skipped", "molecule_failed": "true"}); err != nil {
+		t.Fatalf("close duplicate item root: %v", err)
+	}
+	manifest.Rows[0].ItemRootID = ""
+	manifest.Rows[0].Status = "unit-created"
+	if err := persistDrainManifest(store, drain.ID, manifest, map[string]string{"gc.drain_state": "expanding"}); err != nil {
+		t.Fatalf("persist rewound manifest: %v", err)
+	}
+
+	if _, err := ProcessControl(store, mustGetBead(t, store, drain.ID), ProcessOptions{FormulaSearchPaths: []string{dir}}); err != nil {
+		t.Fatalf("ProcessControl(drain replay): %v", err)
+	}
+	replayed := mustDrainManifest(t, mustGetBead(t, store, drain.ID))
+	if got := replayed.Rows[0].ItemRootID; got != liveRootID {
+		t.Fatalf("replayed item root = %q, want the live root %q, not the closed duplicate %q", got, liveRootID, duplicate.ID)
+	}
+}
+
 func TestProcessDrainReplayConvoyOrderedManifestBlocksOnItemRootNotSourceMember(t *testing.T) {
 	formulatest.EnableV2ForTest(t)
 	dir := t.TempDir()

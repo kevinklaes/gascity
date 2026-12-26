@@ -75,6 +75,9 @@ type UnsettledGraphError struct {
 	RootKey string
 	// RootIDs are the live roots that are known and could not be closed.
 	RootIDs []string
+	// KeptID is the complete root that RootIDs duplicate, if there is one. It
+	// is live too.
+	KeptID string
 	// Err holds the store's answers.
 	Err error
 }
@@ -82,8 +85,12 @@ type UnsettledGraphError struct {
 // Error says what may still happen and which root key to look for.
 func (e *UnsettledGraphError) Error() string {
 	if len(e.RootIDs) > 0 {
-		return fmt.Sprintf("graph create for root key %s is not settled: could not close root %s, which may still run: %v",
-			e.RootKey, strings.Join(e.RootIDs, ", "), e.Err)
+		kept := ""
+		if e.KeptID != "" {
+			kept = fmt.Sprintf(" next to the live root %s", e.KeptID)
+		}
+		return fmt.Sprintf("graph create for root key %s is not settled: could not close root %s, which may still run%s: %v",
+			e.RootKey, strings.Join(e.RootIDs, ", "), kept, e.Err)
 	}
 	return fmt.Sprintf("graph create for root key %s has an unknown outcome: a run may still appear: %v", e.RootKey, e.Err)
 }
@@ -205,9 +212,10 @@ func instantiateAfterUnknownCreate(ctx context.Context, store beads.Store, appli
 	}
 
 	started = s.opts.now()
+	unknownErr := createErr
 	result, createErr := instantiateViaGraphApply(ctx, applier, recipe, opts)
 	if createErr == nil {
-		return s.keepOneRoot(ctx, result)
+		return s.keepOneRoot(ctx, result, unknownErr)
 	}
 	if !graphCreateMayHaveLanded(createErr) {
 		return nil, s.createFailed(createErr)
@@ -218,9 +226,10 @@ func instantiateAfterUnknownCreate(ctx context.Context, store beads.Store, appli
 	}
 
 	s.tracef("creating the beads one by one")
+	unknownErr = createErr
 	result, createErr = instantiateSequential(store, recipe, opts)
 	if createErr == nil {
-		return s.keepOneRoot(ctx, result)
+		return s.keepOneRoot(ctx, result, unknownErr)
 	}
 	// The beads just written are in the store already, so there is nothing to
 	// wait for: the zero deadline has passed.
@@ -242,7 +251,7 @@ func (s *graphSettler) settle(ctx context.Context, deadline time.Time, createErr
 			s.tracef("lookup failed err=%v", lookupErr)
 			lookupErr = fmt.Errorf("%w; then %w", createErr, lookupErr)
 		} else if kept := rootToKeep(roots); kept != nil {
-			return s.adopt(roots, kept)
+			return s.adopt(roots, kept, createErr)
 		}
 
 		remaining := deadline.Sub(s.opts.now())
@@ -267,9 +276,9 @@ func (s *graphSettler) settle(ctx context.Context, deadline time.Time, createErr
 }
 
 // keepOneRoot runs after a create succeeded that followed an unknown one, which
-// may have landed late. It closes every other live root of the launch and
+// returned createErr and may have landed late. It closes every other live root of the launch and
 // returns the one it kept, which isn't always the one just created.
-func (s *graphSettler) keepOneRoot(ctx context.Context, created *Result) (*Result, error) {
+func (s *graphSettler) keepOneRoot(ctx context.Context, created *Result, createErr error) (*Result, error) {
 	var roots []settledRoot
 	delay := graphSettleFirstPoll
 	for retries := 0; ; retries++ {
@@ -290,17 +299,17 @@ func (s *graphSettler) keepOneRoot(ctx context.Context, created *Result) (*Resul
 	}
 	kept := rootToKeep(roots)
 	if kept != nil && kept.id != created.RootID {
-		return s.adopt(roots, kept)
+		return s.adopt(roots, kept, createErr)
 	}
-	if err := s.closeRootsExcept(roots, created.RootID, nil); err != nil {
+	if err := s.closeRootsExcept(roots, created.RootID, createErr); err != nil {
 		return nil, err
 	}
 	return created, nil
 }
 
 // adopt closes every other root and returns kept as the launch's result.
-func (s *graphSettler) adopt(roots []settledRoot, kept *settledRoot) (*Result, error) {
-	if err := s.closeRootsExcept(roots, kept.id, nil); err != nil {
+func (s *graphSettler) adopt(roots []settledRoot, kept *settledRoot, createErr error) (*Result, error) {
+	if err := s.closeRootsExcept(roots, kept.id, createErr); err != nil {
 		return nil, err
 	}
 	s.tracef("adopted root=%s", kept.id)
@@ -313,7 +322,9 @@ func (s *graphSettler) adopt(roots []settledRoot, kept *settledRoot) (*Result, e
 }
 
 // closeRootsExcept closes the subtree of every root but keepID. A root that
-// can't be closed may still run, so it makes the launch unsettled.
+// can't be closed may still run, so it makes the launch unsettled. Closed roots
+// are marked molecule_failed, because a drain looks up its item roots with the
+// closed ones included and must not take one of these for the item's run.
 func (s *graphSettler) closeRootsExcept(roots []settledRoot, keepID string, createErr error) error {
 	var open []string
 	var closeErr error
@@ -321,7 +332,9 @@ func (s *graphSettler) closeRootsExcept(roots []settledRoot, keepID string, crea
 		if root.id == keepID {
 			continue
 		}
-		if _, err := sourceworkflow.CloseWorkflowSubtree(s.store, root.id); err != nil {
+		if _, err := sourceworkflow.CloseWorkflowSubtreeAs(s.store, root.id, beadmeta.OutcomeSkipped,
+			sourceworkflow.WorkflowSubtreeClosedReason,
+			map[string]string{beadmeta.MoleculeFailedMetadataKey: "true"}); err != nil {
 			open = append(open, root.id)
 			closeErr = errors.Join(closeErr, fmt.Errorf("closing root %s: %w", root.id, err))
 			continue
@@ -331,7 +344,7 @@ func (s *graphSettler) closeRootsExcept(roots []settledRoot, keepID string, crea
 	if closeErr == nil {
 		return nil
 	}
-	return &UnsettledGraphError{RootKey: s.rootKey, RootIDs: open, Err: errors.Join(createErr, closeErr)}
+	return &UnsettledGraphError{RootKey: s.rootKey, RootIDs: open, KeptID: keepID, Err: errors.Join(createErr, closeErr)}
 }
 
 // liveRoots reads every open root with the launch's root key and its members
