@@ -93,6 +93,12 @@ func (e *UnsettledGraphError) Unwrap() error {
 	return e.Err
 }
 
+// IsUnsettledGraphError reports whether err wraps an UnsettledGraphError.
+func IsUnsettledGraphError(err error) bool {
+	var unsettled *UnsettledGraphError
+	return errors.As(err, &unsettled)
+}
+
 var bdServeFaultPattern = regexp.MustCompile(`bd serve at \S+ answered 5\d\d\b`)
 
 // graphCreateMayHaveLanded reports whether the store may have written the graph

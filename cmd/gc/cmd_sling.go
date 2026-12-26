@@ -536,6 +536,7 @@ func cmdSlingWithJSON(args []string, isFormula, doNudge, force bool, title strin
 				err:  scanErr,
 			}}))
 		},
+		GraphSettle: graphSettleOptions(stderr),
 	}
 
 	return doSlingBatchWithJSON(opts, deps, store, jsonOutput, humanStdout, stdout, stderr)

@@ -24,6 +24,7 @@ import (
 	convoycore "github.com/gastownhall/gascity/internal/convoy"
 	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/graphroute"
+	"github.com/gastownhall/gascity/internal/molecule"
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/shellquote"
 	"github.com/gastownhall/gascity/internal/sling"
@@ -4660,6 +4661,70 @@ title = "Do work"
 	}
 	if !strings.Contains(stderr.String(), "already has live workflow") {
 		t.Fatalf("stderr = %q, want live workflow conflict", stderr.String())
+	}
+}
+
+// refusingGraphStore answers every graph create, and every bead create after
+// it, with 503 and writes nothing.
+type refusingGraphStore struct {
+	*beads.MemStore
+	refusing bool
+}
+
+func (s *refusingGraphStore) ApplyGraphPlan(context.Context, *beads.GraphApplyPlan) (*beads.GraphApplyResult, error) {
+	s.refusing = true
+	return nil, errors.New("bd create --graph: exit status 1: graph create: applyBatch: bd serve at https://bd.example answered 503 busy: the store is busy")
+}
+
+func (s *refusingGraphStore) Create(b beads.Bead) (beads.Bead, error) {
+	if s.refusing {
+		return beads.Bead{}, errors.New("bd create: bd serve at https://bd.example answered 503 busy: the store is busy")
+	}
+	return s.MemStore.Create(b)
+}
+
+func TestDoSlingGraphWorkflowRefusedByStoreReturnsExit1(t *testing.T) {
+	cfg := &config.City{Workspace: config.Workspace{Name: "test-city"}}
+	applyFeatureFlags(cfg)
+	t.Cleanup(func() { applyFeatureFlags(&config.City{}) })
+	cfg.FormulaLayers.City = []string{testFormulaDir(t)}
+	graphFormula := `
+formula = "graph-work"
+version = 2
+contract = "graph.v2"
+
+[[steps]]
+id = "step"
+title = "Do work"
+`
+	if err := os.WriteFile(filepath.Join(cfg.FormulaLayers.City[0], "graph-work.toml"), []byte(graphFormula), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	deps, stdout, stderr := testDeps(cfg, runtime.NewFake(), newFakeRunner().run)
+	deps.Store = &refusingGraphStore{MemStore: beads.NewMemStoreFrom(1, []beads.Bead{
+		{ID: "BL-42", Title: "Work", Type: "task", Status: "open"},
+	}, nil)}
+	prev := molecule.IsGraphApplyEnabled()
+	molecule.SetGraphApplyEnabled(true)
+	t.Cleanup(func() { molecule.SetGraphApplyEnabled(prev) })
+	now := time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)
+	deps.GraphSettle = molecule.SettleOptions{
+		Now: func() time.Time { return now },
+		Sleep: func(_ context.Context, d time.Duration) error {
+			now = now.Add(d)
+			return nil
+		},
+	}
+	config.InjectImplicitAgents(cfg)
+	addTestControlDispatcherAgents(cfg, "", "frontend")
+	opts := testOpts(config.Agent{Name: "mayor", MaxActiveSessions: intPtr(1)}, "BL-42")
+	opts.OnFormula = "graph-work"
+
+	if code := doSling(opts, deps, nil, stdout, stderr); code != 1 {
+		t.Errorf("doSling returned %d, want 1; stderr: %s", code, stderr.String())
+	}
+	if got := stderr.String(); !strings.Contains(got, "root key graphv2-root:") || !strings.Contains(got, "503 busy") {
+		t.Errorf("stderr = %q, want the root key and the store's answer", got)
 	}
 }
 

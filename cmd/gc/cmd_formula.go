@@ -887,6 +887,7 @@ store, copy them into the binding with
 							Vars:             cookVars,
 							IdempotencyKey:   graphRootKey,
 							PriorityOverride: cloneFormulaCookPriority(source.Priority),
+							Settle:           graphSettleOptions(stderr),
 						})
 						if err != nil {
 							if cleanupErr := closeFormulaCookFailedGraphV2Roots(store, recipe); cleanupErr != nil {
@@ -901,7 +902,10 @@ store, copy them into the binding with
 						// A post-prepare failure discards the invocation; close the
 						// synthetic input convoy it minted (the success path threads the
 						// convoy into the started workflow, so err == nil never reaches here).
-						graphv2.CloseSyntheticInputConvoy(store, syntheticInputConvoyID, attach)
+						// A run that may still appear keeps its input.
+						if !molecule.IsUnsettledGraphError(err) {
+							graphv2.CloseSyntheticInputConvoy(store, syntheticInputConvoyID, attach)
+						}
 						return formulaCommandError(stderr, "gc formula cook", jsonOutput, err)
 					}
 					if jsonOutput {
@@ -1052,6 +1056,7 @@ store, copy them into the binding with
 					Title:          title,
 					Vars:           cookVars,
 					IdempotencyKey: graphRootKey,
+					Settle:         graphSettleOptions(stderr),
 				})
 				if err != nil {
 					return formulaCommandError(stderr, "gc formula cook", jsonOutput, err)
@@ -1117,6 +1122,14 @@ store, copy them into the binding with
 	cmd.Flags().StringVar(&attach, "attach", "", "attach sub-DAG to existing bead (bead gains blocking dep on sub-DAG root)")
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "output JSONL summary")
 	return cmd
+}
+
+// graphSettleOptions tells the user on stderr why a launch is waiting for the
+// store.
+func graphSettleOptions(stderr io.Writer) molecule.SettleOptions {
+	return molecule.SettleOptions{Notify: func(message string) {
+		fmt.Fprintf(stderr, "gc: %s\n", message) //nolint:errcheck // best-effort stderr
+	}}
 }
 
 // emitFormulaCookExecutionFacts projects the cooked run's execution facts from
