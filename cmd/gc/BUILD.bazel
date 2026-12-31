@@ -2722,6 +2722,7 @@ go_test(
         "sling_runner_fixture_windows_test.go",
         "sling_seam_test.go",
         "sling_source_workflow_binding_test.go",
+        "sling_suspended_rigs_test.go",
         "sling_typed_deps_test.go",
         "socket_mode_unix_test.go",
         "soft_reload_test.go",

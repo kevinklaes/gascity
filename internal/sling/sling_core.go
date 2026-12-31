@@ -1360,6 +1360,11 @@ func listSourceWorkflowRoots(deps SlingDeps, sourceBeadID string) ([]sourceWorkf
 	if err != nil {
 		return nil, err
 	}
+	suspended, err := suspendedStoresForSourceWorkflow(deps, stores, sourceBeadID)
+	if err != nil {
+		return nil, err
+	}
+	stores = slices.Concat(stores, suspended)
 	c := &sourceWorkflowRootCollector{
 		deps:           deps,
 		sourceBeadID:   sourceBeadID,
@@ -1973,6 +1978,18 @@ func sourceWorkflowRootByID(deps SlingDeps, sourceBeadID, workflowID, sourceStor
 	if err != nil {
 		return sourceWorkflowRoot{}, false, "stores_error", err
 	}
+	root, ok, reason, err := sourceWorkflowRootByIDInStores(stores, sourceBeadID, workflowID, sourceStoreRef)
+	if err != nil || ok || reason != "not_found" {
+		return root, ok, reason, err
+	}
+	suspended, err := suspendedStoresForID(deps, stores, workflowID)
+	if err != nil {
+		return sourceWorkflowRoot{}, false, "stores_error", err
+	}
+	return sourceWorkflowRootByIDInStores(suspended, sourceBeadID, workflowID, sourceStoreRef)
+}
+
+func sourceWorkflowRootByIDInStores(stores []SourceWorkflowStore, sourceBeadID, workflowID, sourceStoreRef string) (sourceWorkflowRoot, bool, string, error) {
 	reason := "not_found"
 	for _, info := range stores {
 		if info.Store == nil {
@@ -2592,11 +2609,13 @@ func selectedStoreContainer(opts SlingOpts, deps SlingDeps) (beads.Bead, bool) {
 // in_progress. It checks the city primary store (deps.Store) first; if the
 // bead is not there it sweeps the source-workflow stores
 // (deps.SourceWorkflowStores) so rig-prefixed beads — whose record lives in a
-// rig store, not deps.Store — are still reopened. No-op when the bead is
-// already open and unassigned, no store is available, or the bead is absent
-// from every store. Errors on a real primary-store read failure, a store-Update
-// failure, or a SourceWorkflowStores listing/read failure. See
-// SlingOpts.Reassign, #1007, #3408 (assignee), and #3231 (status).
+// rig store, not deps.Store — are still reopened. A suspended rig that was left
+// out of that list is read only if no listed store holds the bead and its id
+// may belong there. No-op when the bead is already open and unassigned, no
+// store is available, or the bead is absent from every store. Errors on a real
+// primary-store read failure, a store-Update failure, or a SourceWorkflowStores
+// listing/read failure. See SlingOpts.Reassign, #1007, #3408 (assignee), and
+// #3231 (status).
 func reopenForReassign(beadID string, deps SlingDeps) error {
 	if deps.Store != (beads.WorkStore{}) {
 		b, err := deps.Store.Get(beadID)
@@ -2621,6 +2640,21 @@ func reopenForReassign(beadID string, deps SlingDeps) error {
 	if err != nil {
 		return fmt.Errorf("listing source-workflow stores to reopen %s for reassign: %w", beadID, err)
 	}
+	found, err := reopenForReassignInStores(stores, beadID)
+	if err != nil || found {
+		return err
+	}
+	suspended, err := suspendedStoresForID(deps, stores, beadID)
+	if err != nil {
+		return fmt.Errorf("reopening %s for reassign: %w", beadID, err)
+	}
+	_, err = reopenForReassignInStores(suspended, beadID)
+	return err
+}
+
+// reopenForReassignInStores reopens the bead in the first store that holds it
+// and reports whether one did.
+func reopenForReassignInStores(stores []SourceWorkflowStore, beadID string) (bool, error) {
 	for _, info := range stores {
 		if info.Store == nil {
 			continue
@@ -2630,11 +2664,11 @@ func reopenForReassign(beadID string, deps SlingDeps) error {
 			if errors.Is(err, beads.ErrNotFound) {
 				continue
 			}
-			return fmt.Errorf("reading %s from store %q to reopen for reassign: %w", beadID, strings.TrimSpace(info.StoreRef), err)
+			return false, fmt.Errorf("reading %s from store %q to reopen for reassign: %w", beadID, strings.TrimSpace(info.StoreRef), err)
 		}
-		return reopenForReassignInStore(info.Store, beadID, b)
+		return true, reopenForReassignInStore(info.Store, beadID, b)
 	}
-	return nil
+	return false, nil
 }
 
 // reopenForReassignInStore clears b's assignee and resets an in_progress

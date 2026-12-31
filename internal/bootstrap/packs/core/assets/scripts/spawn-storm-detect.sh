@@ -23,6 +23,8 @@ set -euo pipefail
 __SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck disable=SC1091
 . "$__SCRIPT_DIR/_bd_trace.sh" "spawn-storm-detect"
+# shellcheck disable=SC1091
+. "$__SCRIPT_DIR/_bead_lookup.sh"
 
 CITY="${GC_CITY:-.}"
 PACK_STATE_DIR="${GC_PACK_STATE_DIR:-${GC_CITY_RUNTIME_DIR:-$CITY/.gc/runtime}/packs/core}"
@@ -263,17 +265,16 @@ fi
 PRUNE_IDS=$(printf '%s\n%s\n' "$TRACKED_IDS" "$UNREAD_IDS" | jq -r -n 'input as $tracked | input as $unread | ($tracked - $unread)[]')
 while IFS= read -r tid; do
     [ -z "$tid" ] && continue
-    # stdout only: gc writes diagnostics to stderr (scope disclosure, doctor
-    # warnings), and merging them into the JSON makes every jq parse fail and
-    # every bead read as "unknown", so nothing is ever pruned. The error path
-    # re-reads with stderr merged, since that is where the not-found text is.
-    if BEAD_OUTPUT=$(gc bd show --json -- "$tid" 2>/dev/null); then
-        BEAD_STATUS=$(echo "$BEAD_OUTPUT" | jq -r 'if type == "array" then (.[0].status // "deleted") elif type == "object" and ((.error // "") | test("not found|no issue found"; "i")) then "deleted" else "unknown" end' 2>/dev/null || echo "unknown")
-    elif BEAD_OUTPUT=$(gc bd show --json -- "$tid" 2>&1 || true); grep -qiE 'not found|no issue found' <<<"$BEAD_OUTPUT"; then
-        BEAD_STATUS="deleted"
-    else
-        BEAD_STATUS="unknown"
-    fi
+    # One lookup decides. Only a closed bead, or one the store says does not
+    # exist, is forgotten; a lookup that failed for another reason, or answered
+    # without a bead, keeps the count for the next sweep.
+    LOOKUP_RC=0
+    BEAD_OUTPUT=$(bead_lookup "$tid") || LOOKUP_RC=$?
+    case "$LOOKUP_RC" in
+        0) BEAD_STATUS=$(jq -r '(if type == "array" then .[0] else . end) | .status // "unknown"' <<<"$BEAD_OUTPUT" 2>/dev/null || echo "unknown") ;;
+        1) BEAD_STATUS="deleted" ;;
+        *) BEAD_STATUS="unknown" ;;
+    esac
     if [ "$BEAD_STATUS" = "closed" ] || [ "$BEAD_STATUS" = "deleted" ]; then
         COUNTS=$(echo "$COUNTS" | jq --arg id "$tid" 'del(.[$id])' 2>/dev/null) || true
         STARTS=$(jq -c --arg id "$tid" 'del(.[$id])' <<<"$STARTS")

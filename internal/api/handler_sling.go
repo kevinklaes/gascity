@@ -17,6 +17,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/execenv"
+	"github.com/gastownhall/gascity/internal/fsys"
 	gitpkg "github.com/gastownhall/gascity/internal/git"
 	"github.com/gastownhall/gascity/internal/reconcilekey"
 	"github.com/gastownhall/gascity/internal/runtime"
@@ -184,6 +185,18 @@ func (s *Server) execSling(ctx context.Context, body slingBody, _ string) (*slin
 	// degraded cross-store conflict coverage.
 	sourceWorkflowScanWarnings := make(map[string]struct{})
 	var sourceWorkflowScanMessages []string
+	tracer := func(format string, args ...any) {
+		fmt.Fprintf(apiSlingStderr(), format+"\n", args...) //nolint:errcheck
+	}
+	suspendedRigs := &sling.SuspendedRigFilter{
+		FS:       fsys.OSFS{},
+		CityPath: s.state.CityPath(),
+		Cfg:      cfg,
+		StoreRef: storeRef,
+		Target:   agentCfg,
+		BeadID:   storeBeadID,
+		Tracef:   tracer,
+	}
 	deps := sling.SlingDeps{
 		CityName: s.state.CityName(),
 		CityPath: s.state.CityPath(),
@@ -200,7 +213,7 @@ func (s *Server) execSling(ctx context.Context, body slingBody, _ string) (*slin
 		Events:     s.state.EventProvider(),
 		StoreRef:   storeRef,
 		SourceWorkflowStores: func() ([]sling.SourceWorkflowStore, error) {
-			return s.sourceWorkflowStores(), nil
+			return leaveOutSuspendedRigs(s.sourceWorkflowStores(), suspendedRigs.LeftOut()), nil
 		},
 		SourceWorkflowStoreScanWarning: func(scanStoreRef string, scanErr error) {
 			key := strings.TrimSpace(scanStoreRef)
@@ -219,9 +232,7 @@ func (s *Server) execSling(ctx context.Context, body slingBody, _ string) (*slin
 		Resolver: apiAgentResolver{},
 		Branches: apiBranchResolver{cityPath: s.state.CityPath()},
 		Notify:   &apiNotifier{state: s.state},
-		Tracer: func(format string, args ...any) {
-			fmt.Fprintf(apiSlingStderr(), format+"\n", args...) //nolint:errcheck
-		},
+		Tracer:   tracer,
 	}
 	sl, err := sling.New(deps)
 	if err != nil {
@@ -523,6 +534,24 @@ func (s *Server) sourceWorkflowStores() []sling.SourceWorkflowStore {
 			Store:    store,
 			StoreRef: "rig:" + rigName,
 		})
+	}
+	return stores
+}
+
+// leaveOutSuspendedRigs hides the stores of the rigs in leftOut from the
+// singleton scan of a launch. The server holds those stores open already, so
+// the rule here is that nothing reads them: each entry keeps only a function
+// that returns the store, for a lookup whose id points there.
+func leaveOutSuspendedRigs(stores []sling.SourceWorkflowStore, leftOut map[string]bool) []sling.SourceWorkflowStore {
+	for i, info := range stores {
+		rigName, isRig := strings.CutPrefix(info.StoreRef, "rig:")
+		if !isRig || !leftOut[rigName] {
+			continue
+		}
+		stores[i] = sling.SourceWorkflowStore{
+			StoreRef:      info.StoreRef,
+			OpenSuspended: func() (beads.Store, error) { return info.Store, nil },
+		}
 	}
 	return stores
 }

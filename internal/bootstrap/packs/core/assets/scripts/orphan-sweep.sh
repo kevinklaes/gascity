@@ -31,6 +31,8 @@ esac
 # shellcheck disable=SC1091
 . "$__SCRIPT_DIR/_bd_trace.sh" "orphan-sweep"
 # shellcheck disable=SC1091
+. "$__SCRIPT_DIR/_bead_lookup.sh"
+# shellcheck disable=SC1091
 . "$__SCRIPT_DIR/order_outcome.sh"
 
 # Where the recovery summary goes. Cities that staff a coordinator role (e.g.
@@ -390,8 +392,11 @@ session_probe_failure_is_unverifiable() {
 # probe_session_candidate reads one session-bead candidate for an assignee.
 # It returns 0 when the candidate is a live session that answers to the
 # assignee, 2 when the read could not establish anything about it, and 1
-# otherwise. PROBED_SESSION_TERMINAL is 1 when the read returned the
-# candidate's own session bead in a terminal state.
+# otherwise. A failed read is 1 only when the store says that the assignee's own
+# id does not exist and that id is one the probe can resolve; a store that is
+# busy, away or answers without a bead says nothing about the holder, so it is
+# 2. PROBED_SESSION_TERMINAL is 1 when the read returned the candidate's own
+# session bead in a terminal state.
 PROBED_SESSION_TERMINAL=0
 SESSION_PROBE_UNREADABLE=""
 probe_session_candidate() {
@@ -399,9 +404,11 @@ probe_session_candidate() {
     local assignee="$2"
     local session_json
     local verdict
+    local lookup_rc=0
     PROBED_SESSION_TERMINAL=0
-    if ! session_json=$(gc bd show --json -- "$session_id" 2>/dev/null); then
-        if session_probe_failure_is_unverifiable "$session_id" "$assignee"; then
+    session_json=$(bead_lookup "$session_id") || lookup_rc=$?
+    if [ "$lookup_rc" -ne 0 ]; then
+        if [ "$lookup_rc" -ne 1 ] || session_probe_failure_is_unverifiable "$session_id" "$assignee"; then
             note_unreadable_session_candidate "$session_id"
             return 2
         fi

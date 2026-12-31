@@ -133,6 +133,10 @@ type SourceWorkflowStore struct {
 	// workflow root lives. Tolerating a fault there would answer "no conflict"
 	// from the one store that could have said otherwise.
 	Strict bool
+	// OpenSuspended is set, and Store left nil, when the entry names a rig that
+	// was left out because it is suspended. Readers skip such an entry unless an
+	// id they look up points at it.
+	OpenSuspended func() (beads.Store, error)
 }
 
 // RouteRequest describes a bead routing operation in typed terms.
@@ -189,7 +193,8 @@ type SlingDeps struct {
 	// already resolved the bead through a narrower view.
 	ValidationQuerier BeadQuerier
 	// SourceWorkflowStores lists every bead store that may contain workflow
-	// roots for source-workflow singleton checks and recovery.
+	// roots for source-workflow singleton checks and recovery. A suspended rig
+	// may be listed without its store; see SourceWorkflowStore.OpenSuspended.
 	SourceWorkflowStores func() ([]SourceWorkflowStore, error)
 	// SourceWorkflowStoreScanWarning reports a non-source store whose live-root
 	// scan failed and was skipped. When nil, scan failures remain fatal. The

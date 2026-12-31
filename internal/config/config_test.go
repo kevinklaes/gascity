@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -7031,6 +7032,51 @@ esac
 `)
 	if count := strings.Count(log, "update ga-dup --status open"); count != 1 {
 		t.Fatalf("update count for ga-dup = %d, want 1; hook log:\n%s", count, log)
+	}
+}
+
+func TestEffectiveOnBootLeavesRoutedWorkflowRootsAlone(t *testing.T) {
+	a := Agent{
+		Name:              "dog-1",
+		Dir:               "hello-world",
+		MinActiveSessions: ptrInt(0), MaxActiveSessions: ptrInt(5),
+		PoolName: "hello-world/dog",
+	}
+	const rows = `[` +
+		`{"id":"ga-root","metadata":{"gc.kind":"workflow","gc.formula_contract":"graph.v2","gc.routed_to":"hello-world/dog"}},` +
+		`{"id":"ga-kind-root","metadata":{"gc.kind":"workflow","gc.routed_to":"hello-world/dog"}},` +
+		`{"id":"ga-contract-root","metadata":{"gc.formula_contract":"graph.v2","gc.routed_to":"hello-world/dog"}},` +
+		`{"id":"ga-both-root","metadata":{"gc.kind":"workflow","gc.routed_to":"hello-world/dog","gc.run_target":"hello-world/dog"}},` +
+		`{"id":"ga-work","metadata":{"gc.routed_to":"hello-world/dog"}}` +
+		`]`
+
+	for _, tc := range []struct {
+		name string
+		read string // the bd subcommand that returns rows
+	}{
+		{"list read", "list --metadata-field gc.routed_to="},
+		{"ephemeral read", "query "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			log := runLifecycleHookCommand(t, a.EffectiveOnBoot(), `#!/bin/sh
+set -eu
+printf '%s\n' "$*" >> "$BD_LOG"
+case "$*" in
+  update*) ;;
+  "`+tc.read+`"*) printf '%s' '`+rows+`' ;;
+  *) printf '[]' ;;
+esac
+`)
+			var updates []string
+			for _, line := range strings.Split(log, "\n") {
+				if strings.HasPrefix(line, "update ") {
+					updates = append(updates, line)
+				}
+			}
+			if want := []string{"update ga-work --status open"}; !slices.Equal(updates, want) {
+				t.Errorf("bd updates = %q, want %q; hook log:\n%s", updates, want, log)
+			}
+		})
 	}
 }
 

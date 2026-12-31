@@ -1211,6 +1211,14 @@ func graphWorkflowAnchorJQPredicate() string {
 		jqMeta(beadmeta.FormulaContractMetadataKey) + ` == "graph.v2")`
 }
 
+// workflowRootJQPredicate is sourceworkflow.IsWorkflowRoot as a jq condition: a
+// bead is a workflow root if either marker says so. Contrast
+// graphWorkflowAnchorJQPredicate, which needs both.
+func workflowRootJQPredicate() string {
+	return `(` + jqMeta(beadmeta.KindMetadataKey) + ` == "` + beadmeta.KindWorkflow + `" or ` +
+		jqMeta(beadmeta.FormulaContractMetadataKey) + ` == "` + beadmeta.FormulaContractGraphV2 + `")`
+}
+
 // serveOrdinaryInProgressCandidateScript selects the first non-anchor row from
 // the bounded second read, then applies the unchanged crash-recovery gates.
 func serveOrdinaryInProgressCandidateScript(federated bool, checkHold bool) string {
@@ -1967,6 +1975,12 @@ func (a *Agent) OnBootIsGenerated() bool {
 	return queryTable[queryOnBoot].override(a) == ""
 }
 
+// buildOnBoot reopens ownerless in-progress work routed to this agent, except
+// workflow roots: a routed root is in_progress and unassigned while its run is
+// parked between steps, so reopening it would offer the root itself as work.
+// The release sweep keeps the same roots (isCanonicalWorkflowRoot in cmd/gc);
+// change both together. A root with only gc.run_target is itself the queued
+// work and is still reopened.
 func buildOnBoot(a *Agent, topo QueryTopology) string {
 	template := a.QualifiedName()
 	if a.PoolName != "" {
@@ -1982,7 +1996,7 @@ func buildOnBoot(a *Agent, topo QueryTopology) string {
 	}
 	routedRead := recoveryReadShell("on_boot", "list "+beadmeta.RoutedToMetadataKey,
 		`bd list`+routedFilter.metadataArgs()+` --status=in_progress`+routedFilter.unassignedArg()+` --json`,
-		`jq -r`+routedFilter.jqArgs()+` '.[] | `+routedFilter.jqSelect()+` | .id'`)
+		`jq -r`+routedFilter.jqArgs()+` '.[] | `+routedFilter.jqSelect()+` | select(`+workflowRootJQPredicate()+` | not) | .id'`)
 	runTargetFilter := pushedReadFilter{
 		metadata: []metadataEq{
 			{beadmeta.RunTargetMetadataKey, "$template"},
@@ -1995,7 +2009,7 @@ func buildOnBoot(a *Agent, topo QueryTopology) string {
 		`jq -r`+runTargetFilter.jqArgs()+` '.[] | `+runTargetFilter.jqSelect()+` | select(`+jqMeta(beadmeta.RoutedToMetadataKey)+` == "") | .id'`)
 	ephemeralRead := recoveryReadShell("on_boot", "query",
 		bdQueryEphemeralStatusShell("in_progress"),
-		`jq -r --arg template "$template" '.[] | select((.assignee // "") == "") | select((`+jqMeta(beadmeta.RoutedToMetadataKey)+` == $template) or ((`+jqMeta(beadmeta.RoutedToMetadataKey)+` == "") and (`+jqMeta(beadmeta.RunTargetMetadataKey)+` == $template) and (`+jqMeta(beadmeta.KindMetadataKey)+` == "`+beadmeta.KindWorkflow+`"))) | .id'`)
+		`jq -r --arg template "$template" '.[] | select((.assignee // "") == "") | select((`+jqMeta(beadmeta.RoutedToMetadataKey)+` == $template and (`+workflowRootJQPredicate()+` | not)) or ((`+jqMeta(beadmeta.RoutedToMetadataKey)+` == "") and (`+jqMeta(beadmeta.RunTargetMetadataKey)+` == $template) and (`+jqMeta(beadmeta.KindMetadataKey)+` == "`+beadmeta.KindWorkflow+`"))) | .id'`)
 	return `template=` + shellquote.Quote(template) + `; exec 3>&1; ` +
 		`{ ` +
 		routedRead +

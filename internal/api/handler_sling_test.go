@@ -22,9 +22,11 @@ import (
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/formula"
 	"github.com/gastownhall/gascity/internal/formulatest"
+	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/molecule"
 	"github.com/gastownhall/gascity/internal/sling"
 	"github.com/gastownhall/gascity/internal/storeref"
+	"github.com/gastownhall/gascity/internal/suspensionstate"
 )
 
 type getErrStore struct {
@@ -1610,5 +1612,175 @@ func TestAPIBeadRouterStampsRoutedAt(t *testing.T) {
 	}
 	if parsed.Before(before) {
 		t.Errorf("%s = %q, want at or after %s", beadmeta.RoutedAtMetadataKey, stamp, before)
+	}
+}
+
+// --- suspended rigs in the source-bead singleton guard ---
+
+// untouchableStore fails the test on any read. Every method it does not
+// override panics on the nil embedded store.
+type untouchableStore struct {
+	beads.Store
+	t *testing.T
+}
+
+func (s untouchableStore) Get(id string) (beads.Bead, error) {
+	s.t.Errorf("Get(%s) on the store of a suspended rig", id)
+	return beads.Bead{}, beads.ErrNotFound
+}
+
+func (s untouchableStore) List(query beads.ListQuery) ([]beads.Bead, error) {
+	s.t.Errorf("List(%+v) on the store of a suspended rig", query)
+	return nil, nil
+}
+
+func captureSlingStderr(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var captured bytes.Buffer
+	orig := apiSlingStderr
+	apiSlingStderr = func() io.Writer { return &captured }
+	t.Cleanup(func() { apiSlingStderr = orig })
+	return &captured
+}
+
+func setRigSuspendedForSlingTest(t *testing.T, state *fakeMutatorState, rig string, suspended bool) {
+	t.Helper()
+	if err := suspensionstate.SetRigSuspended(fsys.OSFS{}, state.CityPath(), rig, &suspended); err != nil {
+		t.Fatalf("SetRigSuspended(%s, %v): %v", rig, suspended, err)
+	}
+}
+
+func addSlingRig(state *fakeMutatorState, name, prefix string, store beads.Store) {
+	state.cfg.Rigs = append(state.cfg.Rigs, config.Rig{Name: name, Path: "/tmp/" + name, Prefix: prefix})
+	state.stores[name] = store
+}
+
+func storeWithLiveRoot(rootID, sourceBeadID, sourceStoreRef string) *beads.MemStore {
+	return beads.NewMemStoreFrom(1, []beads.Bead{{
+		ID: rootID, Title: "existing workflow", Type: "task", Status: "in_progress",
+		Metadata: map[string]string{
+			beadmeta.KindMetadataKey:            beadmeta.KindWorkflow,
+			beadmeta.FormulaContractMetadataKey: beadmeta.FormulaContractGraphV2,
+			beadmeta.SourceBeadIDMetadataKey:    sourceBeadID,
+			beadmeta.SourceStoreRefMetadataKey:  sourceStoreRef,
+		},
+	}}, nil)
+}
+
+func assertSlingConflictNames(t *testing.T, rec *httptest.ResponseRecorder, rootID string) {
+	t.Helper()
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("status = %d, want 409; body = %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), rootID) {
+		t.Fatalf("body = %s, want it to name %s", rec.Body.String(), rootID)
+	}
+}
+
+func slingWarnings(t *testing.T, rec *httptest.ResponseRecorder) []string {
+	t.Helper()
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body = %s", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		WorkflowID string   `json:"workflow_id"`
+		Warnings   []string `json:"warnings"`
+	}
+	if err := json.NewDecoder(rec.Body).Decode(&resp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if resp.WorkflowID == "" {
+		t.Fatal("workflow_id is empty, want a launched workflow")
+	}
+	return resp.Warnings
+}
+
+func TestSlingSuspendedRigStoreIsNotRead(t *testing.T) {
+	srv, state, source := newGraphBindingSlingFixture(t)
+	stderr := captureSlingStderr(t)
+	addSlingRig(state, "paused", "pp", untouchableStore{t: t})
+	setRigSuspendedForSlingTest(t, state, "paused", true)
+
+	if warnings := slingWarnings(t, postGraphSling(t, srv, state, source.ID)); len(warnings) != 0 {
+		t.Fatalf("warnings = %v, want none", warnings)
+	}
+	want := "source-workflow suspended-rig left-out store=rig:paused launch=" + source.ID + " reason=suspended"
+	if got := strings.Count(stderr.String(), want); got != 1 {
+		t.Fatalf("stderr = %q, want %q once", stderr.String(), want)
+	}
+}
+
+func TestSlingSuspendedRigOfTheLaunchIsRead(t *testing.T) {
+	t.Run("source rig", func(t *testing.T) {
+		srv, state, source := newGraphBindingSlingFixture(t)
+		stderr := captureSlingStderr(t)
+		root := seedBindingResidentWorkflowRoot(t, state.stores["myrig"], source.ID)
+		setRigSuspendedForSlingTest(t, state, "myrig", true)
+
+		assertSlingConflictNames(t, postGraphSling(t, srv, state, source.ID), root.ID)
+		if strings.Contains(stderr.String(), "left-out") {
+			t.Fatalf("stderr = %q, want no rig left out", stderr.String())
+		}
+	})
+	t.Run("target rig", func(t *testing.T) {
+		srv, state, _ := newGraphBindingSlingFixture(t)
+		captureSlingStderr(t)
+		state.cfg.Workspace.Prefix = "hq"
+		state.cityBeadStore = beads.NewMemStoreFrom(1, []beads.Bead{{ID: "hq-1", Title: "city task", Type: "task", Status: "open"}}, nil)
+		addSlingRig(state, "paused", "pp", storeWithLiveRoot("pp-7", "hq-1", "city:test-city"))
+		// A rig agent takes a city bead only with a custom sling query and force.
+		// Force does not lift a source-bead conflict on this path.
+		state.cfg.Agents = append(state.cfg.Agents,
+			config.Agent{Name: "helper", Dir: "paused", SlingQuery: "true {}", MaxActiveSessions: intPtr(1)},
+			config.Agent{Name: config.ControlDispatcherAgentName, Dir: "paused", MaxActiveSessions: intPtr(1)},
+		)
+		setRigSuspendedForSlingTest(t, state, "paused", true)
+
+		rec := httptest.NewRecorder()
+		body := `{"target":"paused/helper","formula":"graph-work","attached_bead_id":"hq-1","force":true}`
+		srv.ServeHTTP(rec, newPostRequest(cityURL(state, "/sling"), strings.NewReader(body)))
+		assertSlingConflictNames(t, rec, "pp-7")
+	})
+}
+
+func TestSlingSuspendedRigLeavesConflictInThirdRigVisible(t *testing.T) {
+	srv, state, source := newGraphBindingSlingFixture(t)
+	captureSlingStderr(t)
+	addSlingRig(state, "paused", "pp", untouchableStore{t: t})
+	addSlingRig(state, "third", "th", storeWithLiveRoot("th-7", source.ID, "rig:myrig"))
+	setRigSuspendedForSlingTest(t, state, "paused", true)
+
+	assertSlingConflictNames(t, postGraphSling(t, srv, state, source.ID), "th-7")
+}
+
+func TestSlingSuspendedRigIsReadWhenWorkflowIDPointsAtIt(t *testing.T) {
+	srv, state, source := newGraphBindingSlingFixture(t)
+	captureSlingStderr(t)
+	addSlingRig(state, "paused", "pp", storeWithLiveRoot("pp-7", source.ID, "rig:myrig"))
+	setRigSuspendedForSlingTest(t, state, "paused", true)
+	if err := state.stores["myrig"].SetMetadata(source.ID, "workflow_id", "pp-7"); err != nil {
+		t.Fatal(err)
+	}
+
+	assertSlingConflictNames(t, postGraphSling(t, srv, state, source.ID), "pp-7")
+}
+
+func TestSlingSuspendedRigIsReadAgainAfterResume(t *testing.T) {
+	srv, state, source := newGraphBindingSlingFixture(t)
+	captureSlingStderr(t)
+	second, err := state.stores["myrig"].Create(beads.Bead{Title: "second task", Type: "task"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	addSlingRig(state, "paused", "pp", listFailBeadStore{Store: beads.NewMemStore(), err: errors.New("store is unreachable")})
+	setRigSuspendedForSlingTest(t, state, "paused", true)
+	if warnings := slingWarnings(t, postGraphSling(t, srv, state, source.ID)); len(warnings) != 0 {
+		t.Fatalf("warnings while suspended = %v, want none", warnings)
+	}
+
+	setRigSuspendedForSlingTest(t, state, "paused", false)
+	warnings := slingWarnings(t, postGraphSling(t, srv, state, second.ID))
+	if len(warnings) != 1 || !strings.Contains(warnings[0], "rig:paused") {
+		t.Fatalf("warnings after the resume = %v, want one that names rig:paused", warnings)
 	}
 }
