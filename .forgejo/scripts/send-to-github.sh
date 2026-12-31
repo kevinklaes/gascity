@@ -49,11 +49,15 @@ for c in $commits; do
     echo "::error::${c:0:9}: a private name in the commit message"
     found=1
   fi
-  # A merge commit is compared with its first parent.
-  files=$(git -c core.quotePath=false show --first-parent --format= --name-only "$c")
+  # A merge commit is compared with all of its parents (-c): what one of them has
+  # is public already, or is one of the other commits here. A line that no parent
+  # has starts with one + for each parent.
+  plus=$(git log -1 --format=%P "$c" | wc -w | tr -d ' ')
+  [ "$plus" -gt 0 ] || plus=1
+  files=$(git -c core.quotePath=false show -c --format= --name-only "$c")
   while IFS= read -r file; do
     [ -n "$file" ] || continue
-    added=$(git show --first-parent --format= --no-ext-diff --text "$c" -- ":(top,literal)$file" | grep -a '^+' | tr -d '\0' || true)
+    added=$(git show -c --format= --no-ext-diff --text "$c" -- ":(top,literal)$file" | grep -aE "^\+{$plus}" | tr -d '\0' || true)
     if private "$file" || private "$added"; then
       echo "::error::${c:0:9}: a private name in one of its files: $file"
       found=1
