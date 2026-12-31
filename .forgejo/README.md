@@ -16,18 +16,45 @@ the branch `upstream-main`; nothing runs there.
 
 | Job | What it does | Runner |
 | --- | --- | --- |
-| Build, vet and fast tests | `make build`, `make vet-go`, `make test-fast-parallel` | `CI_RUNS_ON_E2E`, else `["big"]` |
+| Send to GitHub for the tests | Looks for private names, pushes the commit to GitHub, sets the result to pending | `CI_RUNS_ON`, else `["small"]` |
 | zizmor | Audits the workflow files in this directory | `CI_RUNS_ON`, else `["small"]` |
 
-The runner names are Actions variables. The Go job must never run on `small`:
-one `cmd/gc` test build needs more memory than that runner has. `big` has one
-slot for every city, so the Go work is one job, and a new push to a pull request
-cancels its older run.
+The runner names are Actions variables.
 
 Forgejo uses only one workflow directory per commit, and `.forgejo/workflows`
 comes first. A commit that has it runs nothing from `.github/workflows`. Leave
 upstream's files there anyway: Go tests read them, and deleting them would make
 upstream merges conflict.
+
+## The tests on GitHub
+
+Compiling the tests of `cmd/gc` takes about 9 GB since 1.6, and a job on our
+largest runner has 5. GitHub gives a public repository machines with 16 GB for
+free. So `make build`, `make vet-go` and `make test-fast-parallel` run there, in
+`.github/workflows/fork-tests.yml`, on our public fork `kevinklaes/gascity`.
+
+1. `scripts/send-to-github.sh` pushes the commit to `forgejo/pr-<number>` or
+   `forgejo/main` there. The commit status "GitHub / Build, vet and fast tests"
+   becomes pending here, so a pull request waits for it.
+2. The push starts the tests on GitHub.
+3. `workflows/github-results.yml` runs here every 5 minutes and looks up the
+   result, for `main` and for open pull requests. It changes the status to green
+   or red, with a link to the run. After 4 hours without a result the status
+   becomes an error. A schedule runs only from the default branch, so a change to
+   this workflow or its script works once it is on `main`.
+
+**Everything that is pushed there is public, for good.** So the script first
+searches the message, the file names and the added lines of each new commit for
+the expression in the secret `PRIVATE_NAMES`, and pushes nothing if it finds
+one. The log names the commit and the file, never the text. Removing the name in
+a later commit doesn't help: take it out of the commit that added it.
+
+Push only to branches below `forgejo/`, never to `main` and never a tag: those
+start upstream's own workflows. They are also turned off in the fork's settings.
+After an upgrade, check that they still are: a new release can bring new ones.
+
+Secrets: `GH_PUSH_KEY`, a deploy key that can write to the fork only, and
+`PRIVATE_NAMES`. GitHub holds nothing of ours.
 
 ## Heavy tests, at night
 
@@ -91,6 +118,8 @@ upstream's and stays as it is.
 
 ## Reading a red run
 
+For the Go tests, follow the link of the commit status to GitHub.
+
 Open the step "Show what failed". It prints the end of each failed test log,
 then every failed test with the lines that say why. The test runner's own output
 is shorter: for each failed job at most 40 lines, either its `--- FAIL:` lines
@@ -98,23 +127,15 @@ with the two lines after each, or the end of the log if it has none. That names
 the test but often leaves out the reason. If the step "Show what failed" is
 empty, the failure is in the output of the step that failed.
 
-A run that hangs stops at the 90-minute limit of "Fast tests". Every 5 minutes
+A run that hangs stops at the time limit of "Fast tests". Every 5 minutes
 that step prints the memory in use and the largest processes, and "Show what
 failed" prints the end of the log that was being written.
 
-The step "Memory used" shows whether the job ran out of memory: look for
-`oom_kill` above 0 in `memory.events`.
+The nightly jobs still run here. Their step "Memory used" shows whether one ran
+out of memory: look for `oom_kill` above 0 in `memory.events`.
 
-Compiling the `cmd/gc` test package is the peak. Without a limit it takes over
-6 GiB (measured on macOS with 1.5.3), more than the job has, so "Fast tests"
-gives the Go build tools a memory limit through `GOFLAGS`. If that package
-outgrows the limit, the runner needs more memory.
-
-Vetting that package is next: 3.7 GiB for one process (measured on macOS with
-1.6.1). The step "Vet" therefore has a memory limit too, and runs one process at
-a time.
-
-Agents can read the log with `bin/forgejo-ci-log` from the aurora repo.
+Agents read the log of a job here with `bin/forgejo-ci-log` from the aurora repo,
+and the log on GitHub with `gh run view --log-failed`.
 
 ## Tests that don't run here
 

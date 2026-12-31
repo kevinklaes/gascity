@@ -1,11 +1,10 @@
 # Owned by the fork kevinklaes/gascity, not by upstream: the Go tests that need
 # more memory than the runners of our own server have. Our server keeps the
 # pull requests and the light checks. It pushes each commit to test here, to a
-# branch forgejo/<name>, and this workflow reports back with a commit status.
+# branch forgejo/<name>, and looks up the result of the run afterwards.
 #
 # Only our server pushes such branches, and none of upstream's workflows starts
-# on them. Pull requests on GitHub don't start this workflow, so it never runs
-# somebody else's code with the secrets below.
+# on them. This workflow has no secrets.
 name: Fork tests
 
 on:
@@ -24,17 +23,23 @@ defaults:
     shell: bash
 
 jobs:
+  # What `make test-fast-parallel` runs, plus build and vet. Each part has a
+  # machine of its own, because one after the other they take over 70 minutes.
   go:
-    name: Build, vet and fast tests
+    name: ${{ matrix.part }}
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 60
     permissions:
       contents: read
+    strategy:
+      # One red part doesn't hide what the others would say.
+      fail-fast: false
+      matrix:
+        part: [build, core, cmd-gc-1, cmd-gc-2, cmd-gc-3, cmd-gc-4, cmd-gc-5, cmd-gc-6]
     env:
       # Compiling the cmd/gc test package takes about 9 GB, and the machine has
-      # 16: one test binary at a time, and at most two compiles.
+      # 16: at most two compiles at a time.
       GOFLAGS: -p=2
-      LOCAL_TEST_JOBS: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -44,6 +49,8 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
+
+      - uses: ./.github/actions/go-mod-download # zizmor: ignore[self-repository]
 
       # libicu-dev and a C++ compiler: cgo builds of go-icu-regex and gozstd.
       # The rest: tests skip themselves when one of these is missing.
@@ -62,87 +69,43 @@ jobs:
           .github/scripts/install-dolt-archive.sh "$DOLT_VERSION"
           .github/scripts/install-bd-archive.sh "$BD_VERSION"
 
-      # A missing tool would turn into silent skips. Looked up the way
-      # scripts/test-local-parallel starts its jobs: clean env, login shell.
+      # A missing tool would turn into silent skips.
       - name: Check the tools the tests look for
         run: |
-          env -i PATH="$PATH" HOME="$HOME" bash -lc '
-            missing=0
-            for tool in go gcc g++ git jq tmux dolt bd lsof flock timeout python3 node getfattr ssh; do
-              if ! command -v "$tool"; then
-                echo "::error::$tool is not on PATH"
-                missing=1
-              fi
-            done
-            exit "$missing"'
+          missing=0
+          for tool in go gcc g++ git jq tmux dolt bd lsof flock timeout python3 node getfattr ssh; do
+            if ! command -v "$tool"; then
+              echo "::error::$tool is not on PATH"
+              missing=1
+            fi
+          done
+          exit "$missing"
 
       - name: Build
+        if: matrix.part == 'build'
         run: make build
 
       - name: Vet
+        if: matrix.part == 'build' && !cancelled()
         run: make vet-go
 
-      # The step gives up before the job does, so that the next one can still
-      # show where it hung.
-      - name: Fast tests
-        timeout-minutes: 70
+      - name: Small tests
+        if: matrix.part == 'build' && !cancelled()
         run: |
           set -euo pipefail
-          logs="$RUNNER_TEMP/fast-logs"
-          mkdir -p "$logs"
-          while sleep 300 >/dev/null 2>&1; do
-            echo "-- $(date -u +%T)"
-            free -m
-            ps -eo pid,etime,stat,rss,comm --sort=-rss | head -n 4 || true
-          done &
-          trap 'kill $!' EXIT
-          make test-fast-parallel EXTRA_TEST_ENV="LOCAL_TEST_LOG_DIR=$logs"
+          make test-fsys-darwin-compile
+          bash scripts/test-push-gate-lock.sh
+          bash scripts/test-local-concurrency.sh
 
-      # The test runner prints at most 40 lines of a failed job. The logs hold
-      # bytes that make grep call them binary, hence -a.
-      - name: Show what failed
-        if: failure()
-        run: |
-          set -euo pipefail
-          shopt -s nullglob
-          pattern='--- FAIL:|^FAIL|^panic:|^fatal error:|signal: killed|test timed out|harness watchdog'
-          for log in "$RUNNER_TEMP"/fast-logs/*.log; do
-            grep -aqE -e "$pattern" "$log" || continue
-            echo "== $(basename "$log")"
-            grep -a -m 100 -A 12 -nE -e "$pattern" "$log" | cut -c1-500
-          done
+      # These packages are small, so three at a time fit.
+      - name: Core tests
+        if: matrix.part == 'core'
+        env:
+          GOFLAGS: -p=3
+        run: make -f Makefile -f .github/fork-tests.mk fork-core
 
-  # Tells our server the result for the commit, which has the same id there.
-  # The secrets: FORGEJO_STATUS_URL, the address of the repository in the
-  # server's API, and FORGEJO_STATUS_TOKEN, which may only set a commit status.
-  report:
-    name: Report the result
-    needs: [go]
-    if: always()
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions: {}
-    steps:
-      - env:
-          URL: ${{ secrets.FORGEJO_STATUS_URL }}
-          TOKEN: ${{ secrets.FORGEJO_STATUS_TOKEN }}
-          SHA: ${{ github.sha }}
-          RESULT: ${{ needs.go.result }}
-          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          set -euo pipefail
-          case "$RESULT" in
-            success) state=success ;;
-            # Replaced by a newer push: that one reports for its own commit.
-            cancelled) echo "cancelled, nothing reported"; exit 0 ;;
-            *) state=failure ;;
-          esac
-          if [ -z "$URL" ] || [ -z "$TOKEN" ]; then
-            echo "::warning::$state isn't reported: the secrets aren't set"
-            exit 0
-          fi
-          jq -n --arg s "$state" --arg u "$RUN" \
-            '{state: $s, context: "GitHub / Build, vet and fast tests", description: $s, target_url: $u}' |
-            curl -fsS --retry 5 --retry-all-errors -K <(printf 'header = "Authorization: token %s"\n' "$TOKEN") \
-              -H 'Content-Type: application/json' --data-binary @- -o /dev/null "$URL/statuses/$SHA"
-          echo "reported $state for $SHA"
+      - name: cmd/gc tests
+        if: startsWith(matrix.part, 'cmd-gc-')
+        env:
+          PART: ${{ matrix.part }}
+        run: make -f Makefile -f .github/fork-tests.mk fork-cmd-gc PART="${PART#cmd-gc-}"

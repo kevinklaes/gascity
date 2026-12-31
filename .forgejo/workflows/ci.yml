@@ -7,17 +7,15 @@ name: CI
 on:
   pull_request:
     # upgrade/**: an upstream release is prepared there, with our patches.
-    # Pushes there run nothing: each pull request into it was tested, and `big`
-    # has one slot for every city.
+    # Pushes there run nothing: each pull request into it was tested.
     branches: [main, "upgrade/**"]
   push:
     branches: [main]
 
 permissions: {}
 
-# A new push to a pull request replaces its older run, which frees the only
-# `big` slot. Every push to main keeps its own result. The group
-# uses the SHA because Forgejo leaves github.run_id empty here.
+# A new push to a pull request replaces its older run. The group uses the SHA
+# because Forgejo leaves github.run_id empty here.
 concurrency:
   group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -27,144 +25,51 @@ defaults:
     shell: bash
 
 jobs:
-  go:
-    name: Build, vet and fast tests
-    # Never falls back to `small`: one cmd/gc test build needs more than its
-    # 1.5 GiB.
-    runs-on: ${{ fromJSON(vars.CI_RUNS_ON_E2E || '["big"]') }}
-    # Below the runner's own 2-hour limit.
-    timeout-minutes: 110
+  # The Go tests need more memory than our runners have, so they run on GitHub.
+  # This job only sends the commit there and doesn't wait: the commit status
+  # stays pending until github-results.yml brings the result back.
+  github:
+    name: Send to GitHub for the tests
+    # The secrets are only for our own branches.
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["small"]') }}
+    timeout-minutes: 20
     permissions:
       contents: read
+      statuses: write
     env:
-      # Build: two compiles at a time in 5 GiB. Vet sets its own. The test
-      # runner appends its own -p, which wins there.
-      GOFLAGS: -p=2
-      # One heavy test binary at a time.
-      LOCAL_TEST_JOBS: "1"
+      SHA: ${{ github.event.pull_request.head.sha || github.sha }}
     steps:
+      # All of the history: the push needs it, and so does the search for
+      # private names.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
+          ref: ${{ env.SHA }}
 
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: go.mod
-          cache: false
-
-      # libicu-dev and a C++ compiler: cgo builds of go-icu-regex and gozstd.
-      # tini: reaps orphans during the tests, see "Fast tests".
-      # The rest: tests skip themselves when one of these is missing.
-      - name: Install system packages
-        run: |
-          set -euo pipefail
-          sudo apt-get -o Acquire::Retries=5 update
-          sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
-            build-essential libicu-dev tini tmux jq lsof attr openssh-client
-
-      - name: Install dolt and bd at the deps.env pins
-        run: |
-          set -euo pipefail
-          # shellcheck source=/dev/null
-          source deps.env
-          .github/scripts/install-dolt-archive.sh "$DOLT_VERSION"
-          .github/scripts/install-bd-archive.sh "$BD_VERSION"
-
-      # A missing tool would turn into silent skips. Looked up the way
-      # scripts/test-local-parallel starts its jobs: clean env, login shell.
-      - name: Check the tools the tests look for
-        run: |
-          env -i PATH="$PATH" HOME="$HOME" bash -lc '
-            missing=0
-            for tool in go gcc g++ git jq tmux dolt bd lsof flock timeout python3 node tini getfattr ssh; do
-              if ! command -v "$tool"; then
-                echo "::error::$tool is not on PATH"
-                missing=1
-              fi
-            done
-            exit "$missing"'
-
-      - name: Build
-        run: make build
-
-      # Not `make vet`: since 1.6 that needs Bazel, which our runners don't have.
-      - name: Vet
+      - name: Look for private names, then send
         env:
-          # Vetting the cmd/gc test package takes 3.7 GiB, and a second process
-          # next to it was too much for this job's 5. The limit brings it to 3.0
-          # at the same speed, and -p=1 keeps it alone.
-          GOFLAGS: -p=1
-          GOMEMLIMIT: 3000MiB
-        run: make vet-go
+          PRIVATE_NAMES: ${{ secrets.PRIVATE_NAMES }}
+          GH_PUSH_KEY: ${{ secrets.GH_PUSH_KEY }}
+          NAME: ${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || 'main' }}
+        run: |
+          set -euo pipefail
+          [ -n "$GH_PUSH_KEY" ] || { echo "::error::GH_PUSH_KEY isn't set"; exit 1; }
+          .forgejo/scripts/send-to-github.sh "$SHA" "$NAME"
 
-      # PID 1 in the job container is `sleep`, which never reaps. A killed
-      # orphan would stay a zombie, and tests that wait for its PID to go away
-      # would fail. `tini -s` adopts and reaps orphans instead.
-      # The step gives up before the job does, so that the next steps can still
-      # show where it hung. The runner prints nothing while a test job runs, so
-      # a line every 5 minutes shows what is running and how full memory is.
-      - name: Fast tests
-        timeout-minutes: 90
+      - name: Mark the result as pending
         env:
-          # Compiling the cmd/gc test package takes over 6 GiB if the compiler
-          # may, and this job has 5. The limit brings it to about 4.2, and -w
-          # (no debug info) the link from 4.1 to 3.2. The test scripts drop
-          # GOMEMLIMIT itself, but pass GOFLAGS on.
-          GOFLAGS: "-p=2 -ldflags=-w '-toolexec=/usr/bin/env GOMEMLIMIT=3000MiB'"
+          TOKEN: ${{ github.token }}
+          API: ${{ github.server_url }}/api/v1/repos/${{ github.repository }}
+          # The same name as in github-results.yml.
+          CONTEXT: GitHub / Build, vet and fast tests
         run: |
           set -euo pipefail
-          logs="$RUNNER_TEMP/fast-logs"
-          mkdir -p "$logs"
-          while sleep 300 >/dev/null 2>&1; do
-            echo "-- $(date -u +%T) memory $(cat /sys/fs/cgroup/memory.current), $(grep full /sys/fs/cgroup/memory.pressure)"
-            ps -eo pid,etime,stat,rss,comm --sort=-rss | head -n 4 || true
-          done &
-          trap 'kill $!' EXIT
-          tini -s -- make test-fast-parallel EXTRA_TEST_ENV="LOCAL_TEST_LOG_DIR=$logs"
-
-      # For a failed job, the test runner prints at most 40 lines: its top-level
-      # `--- FAIL:` lines with the two lines after each, or the end of the log if
-      # there are none. That often leaves the reason out. The last 300 lines can
-      # miss it too, so the end of this step prints every failure with the lines
-      # after it. The logs hold bytes that make grep call them binary, hence -a.
-      - name: Show what failed
-        if: failure()
-        run: |
-          set -euo pipefail
-          shopt -s nullglob
-          pattern='--- FAIL:|^FAIL|^panic:|^fatal error:|signal: killed|test timed out|harness watchdog'
-          failed=()
-          for log in "$RUNNER_TEMP"/fast-logs/*.log; do
-            grep -aqE -e "$pattern" "$log" || continue
-            failed+=("$log")
-            echo "::group::$(basename "$log"), last 300 lines"
-            tail -n 300 "$log"
-            echo "::endgroup::"
-          done
-          # A job that hung has no failure in its log: show the newest one.
-          if [ "${#failed[@]}" -eq 0 ]; then
-            newest=""
-            for log in "$RUNNER_TEMP"/fast-logs/*.log; do
-              if [ -z "$newest" ] || [ "$log" -nt "$newest" ]; then newest="$log"; fi
-            done
-            if [ -n "$newest" ]; then
-              echo "== $(basename "$newest"), last 100 lines"
-              tail -n 100 "$newest"
-            fi
-            ps -eo pid,ppid,etime,stat,rss,args --sort=-rss | cut -c1-200 | head -n 25 || true
-          fi
-          for log in "${failed[@]}"; do
-            echo "== $(basename "$log")"
-            grep -a -m 100 -A 12 -nE -e "$pattern" "$log" | cut -c1-500
-          done
-
-      - name: Memory used
-        if: always()
-        run: |
-          for f in memory.max memory.peak memory.events; do
-            echo "== $f"
-            cat "/sys/fs/cgroup/$f" || true
-          done
+          jq -n --arg c "$CONTEXT" \
+            '{state: "pending", context: $c, description: "runs on GitHub", target_url: "https://github.com/kevinklaes/gascity/actions"}' |
+            curl -fsS --retry 3 -K <(printf 'header = "Authorization: token %s"\n' "$TOKEN") \
+              -H 'Content-Type: application/json' --data-binary @- -o /dev/null "$API/statuses/$SHA"
 
   workflow-check:
     name: zizmor
