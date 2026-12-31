@@ -77,5 +77,10 @@ if [ -n "${GH_PUSH_KEY:-}" ]; then
   export GIT_SSH_COMMAND="ssh -F none -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$hosts"
 fi
 # Only ever below forgejo/: none of upstream's workflows starts there.
+# A push that changes nothing starts no run, so a commit that is sent again needs
+# its branch gone first.
+if [ "$(git rev-parse -q --verify "refs/public/fork/$name" || true)" = "$commit" ]; then
+  git push -q "$push" ":refs/heads/forgejo/$name"
+fi
 git push -q "$push" "+$commit:refs/heads/forgejo/$name"
 echo "sent ${commit:0:9} to forgejo/$name"
