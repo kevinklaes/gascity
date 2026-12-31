@@ -9,7 +9,8 @@ name: Fork tests
 
 on:
   push:
-    branches: ["forgejo/**"]
+    # forgejo/heavy belongs to fork-heavy.yml.
+    branches: ["forgejo/**", "!forgejo/heavy"]
 
 permissions: {}
 
@@ -45,41 +46,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: go.mod
-          cache: false
-
-      - uses: ./.github/actions/go-mod-download # zizmor: ignore[self-repository]
-
-      # libicu-dev and a C++ compiler: cgo builds of go-icu-regex and gozstd.
-      # The rest: tests skip themselves when one of these is missing.
-      - name: Install system packages
-        run: |
-          set -euo pipefail
-          sudo apt-get -o Acquire::Retries=5 update
-          sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
-            build-essential libicu-dev tmux jq lsof attr openssh-client
-
-      - name: Install dolt and bd at the deps.env pins
-        run: |
-          set -euo pipefail
-          # shellcheck source=/dev/null
-          source deps.env
-          .github/scripts/install-dolt-archive.sh "$DOLT_VERSION"
-          .github/scripts/install-bd-archive.sh "$BD_VERSION"
-
-      # A missing tool would turn into silent skips.
-      - name: Check the tools the tests look for
-        run: |
-          missing=0
-          for tool in go gcc g++ git jq tmux dolt bd lsof flock timeout python3 node getfattr ssh; do
-            if ! command -v "$tool"; then
-              echo "::error::$tool is not on PATH"
-              missing=1
-            fi
-          done
-          exit "$missing"
+      - uses: ./.github/actions/setup-fork # zizmor: ignore[self-repository]
 
       - name: Build
         if: matrix.part == 'build'

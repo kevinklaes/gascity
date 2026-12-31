@@ -33,5 +33,8 @@ jobs:
         env:
           TOKEN: ${{ github.token }}
           API: ${{ github.server_url }}/api/v1/repos/${{ github.repository }}
-          # The same name as in ci.yml.
-          CONTEXT: GitHub / Build, vet and fast tests
+          # Workflow on GitHub = commit status here. The names are those in ci.yml
+          # and heavy.yml.
+          CHECKS: |
+            fork-tests.yml=GitHub / Build, vet and fast tests
+            fork-heavy.yml=heavy-tests

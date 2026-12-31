@@ -58,15 +58,22 @@ Secrets: `GH_PUSH_KEY`, a deploy key that can write to the fork only, and
 
 ## Heavy tests, at night
 
-`workflows/heavy.yml` runs the suites that are too long for a pull request:
-acceptance Tier A, the bead storage and review formula integration tests, and
-the `cmd/gc` tests that start real processes. The jobs run one after the other
-on `big`.
+These suites are too long for a pull request: acceptance Tier A, the bead
+storage and review formula integration tests, and the `cmd/gc` tests that start
+real processes. They run on GitHub too, in `.github/workflows/fork-heavy.yml`,
+each part on a machine of its own.
 
-It starts every night at 09:17 UTC on the default branch, and does nothing if
-that commit already has a result. The result is the commit status `heavy-tests`,
-green or red. To test a commit again, start the workflow by hand on the Actions
-page: that always runs.
+`workflows/heavy.yml` starts every night at 09:17 UTC on the default branch. It
+sends the commit to `forgejo/heavy` on GitHub, with the same search for private
+names, and does nothing if that commit already has a result.
+`workflows/github-results.yml` brings the result back as the commit status
+`heavy-tests`, green or red. If `main` moves on before that, the status of the
+older commit stays pending, and the next night tests the new one.
+
+To test a commit again, start the workflow by hand on the Actions page: that
+always runs. To run these suites for a pull request, push its commit to
+`forgejo/heavy` with `scripts/send-to-github.sh <commit> heavy` and read the
+result on GitHub.
 
 `main` must stay the repo's default branch: Forgejo runs a schedule only from
 there.
@@ -118,21 +125,10 @@ upstream's and stays as it is.
 
 ## Reading a red run
 
-For the Go tests, follow the link of the commit status to GitHub.
-
-Open the step "Show what failed". It prints the end of each failed test log,
-then every failed test with the lines that say why. The test runner's own output
-is shorter: for each failed job at most 40 lines, either its `--- FAIL:` lines
-with the two lines after each, or the end of the log if it has none. That names
-the test but often leaves out the reason. If the step "Show what failed" is
-empty, the failure is in the output of the step that failed.
-
-A run that hangs stops at the time limit of "Fast tests". Every 5 minutes
-that step prints the memory in use and the largest processes, and "Show what
-failed" prints the end of the log that was being written.
-
-The nightly jobs still run here. Their step "Memory used" shows whether one ran
-out of memory: look for `oom_kill` above 0 in `memory.events`.
+For the Go tests and the heavy tests, follow the link of the commit status to
+GitHub. The name of the red part says which `make` target failed, and the test's
+own output is in the step that failed. Each part has a time limit of its own, for
+`go test` and for the job, so a part that hangs ends red with a stack trace.
 
 Agents read the log of a job here with `bin/forgejo-ci-log` from the aurora repo,
 and the log on GitHub with `gh run view --log-failed`.
@@ -165,7 +161,7 @@ shape of a test case.
 | The eight `cmd/gc` mount-namespace tests: those in `dolt_leak_guard_mntns_test.go` that call `startMntnsVictim`, and those in `tmux_leak_guard_mntns_test.go` that call `startTmuxServerInPrivateTmp` | They need `bwrap`, which we don't install. With it they would still skip if the job container can't make a mount namespace |
 | Process-backed `cmd/gc` tests | The fast set turns them off with `GC_FAST_UNIT=1`. They belong to `make test-cmd-gc-process-parallel`, which runs at night |
 | `loadavg.default_path_opens_proc_loadavg` in `scripts/test-local-concurrency.sh`, and `TestSpoolSweepCapsSuccessfulPhysicalDirectoryOpenatCalls` | They need `strace`, which we don't install: with it, the first one failed in the job container because the trace didn't show the file |
-| The six `internal/workspacesvc` tests that start a real orphan (`spawnOrphanForTest`) | They need orphans to go to PID 1. Here `tini` adopts them, because PID 1 in the job container is `sleep`, which never reaps |
+| The six `internal/workspacesvc` tests that start a real orphan (`spawnOrphanForTest`) | They need orphans to go to PID 1. Not confirmed for the machines on GitHub |
 | Tests that need macOS or root | The runner is Linux and doesn't run as root |
 
 Not confirmed: these skip if the job image doesn't have the tool. We don't
