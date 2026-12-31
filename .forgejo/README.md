@@ -53,9 +53,10 @@ there.
    `git merge -s ours` is wrong here, because it keeps our tree.
 3. Bring `.forgejo/` back, and then our patches, through pull requests into the
    branch. The last pull request goes from the branch to `main`.
-4. Merge the pull request with that merge commit, and the last one, with a merge
-   commit. Never squash or rebase them: git would no longer know the tag as an
-   ancestor, and the next upgrade would conflict everywhere.
+4. Two pull requests need a merge commit: the one that holds the commit from
+   step 2, and the last one, into `main`. Never squash or rebase them: git would
+   no longer know the tag as an ancestor, and the next upgrade would conflict
+   everywhere.
 5. Go comes from `go.mod`, and dolt and bd come from `deps.env`. They move with
    the upgrade. Don't write their versions here.
 6. Check what each `make` target that our workflows call does in the new release.
@@ -119,7 +120,8 @@ when one of the tools we install is gone.
 
 CI doesn't show skips: `make test-fast-parallel` prints a job's log only when the
 job fails. This list comes from reading the tests, and a green run can't confirm
-it. These are the known skips:
+it. It isn't complete: it leaves out skips that depend on the machine or on the
+shape of a test case.
 
 | Not run | Why |
 | --- | --- |
@@ -127,16 +129,32 @@ it. These are the known skips:
 | `TestPokeActivityRealTmux` | Opt-in: needs `GC_TMUX_INTEGRATION=1` |
 | `TestMCPMailConformanceLive` | Opt-in: needs `GC_TEST_MCP_MAIL` |
 | `TestPackRegistryLiveGascityPacksCatalog` | Opt-in: needs `GC_TEST_GASCITY_PACKS_REGISTRY` |
+| `TestV2G1Budget`, `TestV2GatherProductionShape` | Opt-in: need `GC_V2_G1=1` and `GC_V2_G1B_STORE` |
+| `TestReplay` | Opt-in: needs `GC_V2_REPLAY_DIR` |
+| `TestSimCoverageGate` | Opt-in: needs `GC_V2_SIM_COVERAGE_FILES` |
+| `TestSplitStrictControllerSharesOneProjection` | Opt-in: needs `GC_TEST_SPLIT_STRICT=1` |
+| `TestCommittedSpecAgainstBase` | Upstream's check for breaking API changes. Outside Bazel it has no base spec. `make openapi-breaking-check-go` runs the same check without Bazel; our CI doesn't call it |
 | The Postgres case of `TestMetadataEmptyStringClearContract` | Always skips: upstream hasn't written it yet |
+| `TestRalphFinalizeOuterExhaustsInnerPasses` | Always skips: nested ralph loops deadlock upstream |
+| `TestGcBdUsesEnclosingRigWhenNoFlag`, `TestE1PreLeafBooleanHelpNoScopeEager` | Always skip: upstream's `ga-klo4gz` |
 | The eight `cmd/gc` mount-namespace tests: those in `dolt_leak_guard_mntns_test.go` that call `startMntnsVictim`, and those in `tmux_leak_guard_mntns_test.go` that call `startTmuxServerInPrivateTmp` | They need `bwrap`, which we don't install. With it they would still skip if the job container can't make a mount namespace |
 | Process-backed `cmd/gc` tests | The fast set turns them off with `GC_FAST_UNIT=1`. They belong to `make test-cmd-gc-process-parallel`, which runs at night |
 | `loadavg.default_path_opens_proc_loadavg` in `scripts/test-local-concurrency.sh`, and `TestSpoolSweepCapsSuccessfulPhysicalDirectoryOpenatCalls` | They need `strace`, which we don't install: with it, the first one failed in the job container because the trace didn't show the file |
 | The six `internal/workspacesvc` tests that start a real orphan (`spawnOrphanForTest`) | They need orphans to go to PID 1. Here `tini` adopts them, because PID 1 in the job container is `sleep`, which never reaps |
 | Tests that need macOS or root | The runner is Linux and doesn't run as root |
 
-Not confirmed: `TestDelegatedExecPathsRefuseHostSystemctl` skips if the job image
-has no `systemctl`. Tests with the `integration` build tag aren't in this list,
-because the fast set doesn't compile them.
+Not confirmed: these skip if the job image doesn't have the tool. We don't
+install any of them.
+
+| Test | Tool |
+| --- | --- |
+| `TestDelegatedExecPathsRefuseHostSystemctl` | `systemctl` |
+| `TestGateAgainstOasdiff` | `oasdiff` |
+| `TestExecJourneyOnScreen`, `TestScreenReferenceIsConformant` | `screen` |
+| The `zsh` case of `TestAttachedRigScopeShellToken` | `zsh` |
+
+Tests with the `integration` build tag aren't in these lists, because the fast
+set doesn't compile them.
 
 We exclude no test ourselves. If one has to be excluded later, exclude it by
 name and add it here with the reason and its bead.
