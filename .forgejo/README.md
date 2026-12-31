@@ -26,6 +26,15 @@ comes first. A commit that has it runs nothing from `.github/workflows`. Leave
 upstream's files there anyway: Go tests read them, and deleting them would make
 upstream merges conflict.
 
+## The tests on GitHub
+
+From 1.6.1 on, the Go tests run on our public fork on GitHub, because our
+runners don't have enough memory to compile them. `workflows/github-results.yml`
+runs here every 5 minutes. For `main` and each open pull request with a pending
+status "GitHub / Build, vet and fast tests" it looks up the run there and sets
+the status to green or red. It is on `main` already, because Forgejo runs a
+schedule only from the default branch. The 1.6.1 branch explains the rest.
+
 ## Heavy tests, at night
 
 `workflows/heavy.yml` runs the suites that are too long for a pull request:
