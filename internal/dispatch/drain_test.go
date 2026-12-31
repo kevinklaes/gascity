@@ -485,6 +485,7 @@ func TestProcessDrainSharedAdvancesOneItemAtATime(t *testing.T) {
 	}
 	drain = mustGetBead(t, store, drain.ID)
 	manifest := mustDrainManifest(t, drain)
+	assertDrainRecord(t, store, drain.ID, "2")
 	if manifest.Context != "shared" || len(manifest.Rows) != 2 {
 		t.Fatalf("manifest = %+v, want two-row shared manifest", manifest)
 	}
@@ -525,6 +526,10 @@ func TestProcessDrainSharedAdvancesOneItemAtATime(t *testing.T) {
 	if result.Action != "drain-succeeded" {
 		t.Fatalf("Action = %q, want drain-succeeded", result.Action)
 	}
+	if got := mustGetBead(t, store, drain.ID).Status; got != "closed" {
+		t.Fatalf("drain status = %q, want closed", got)
+	}
+	assertDrainRecord(t, store, drain.ID, "2")
 	manifest = mustDrainManifest(t, mustGetBead(t, store, drain.ID))
 	for _, row := range manifest.Rows {
 		member := mustGetBead(t, store, row.MemberID)
@@ -750,6 +755,7 @@ func TestProcessDrainSeparateCompletesAfterItemRootsClose(t *testing.T) {
 	}
 	drain = mustGetBead(t, store, drain.ID)
 	manifest := mustDrainManifest(t, drain)
+	assertDrainRecord(t, store, drain.ID, "2")
 	if _, err := ProcessControl(beadstest.Graph(store), drain, ProcessOptions{Work: beadstest.Work(store), FormulaSearchPaths: []string{dir}}); !errors.Is(err, ErrControlPending) {
 		t.Fatalf("ProcessControl(drain before item close) error = %v, want pending", err)
 	}
@@ -770,6 +776,7 @@ func TestProcessDrainSeparateCompletesAfterItemRootsClose(t *testing.T) {
 	if drain.Status != "closed" || drain.Metadata["gc.outcome"] != "pass" {
 		t.Fatalf("drain = %+v, want closed pass", drain)
 	}
+	assertDrainRecord(t, store, drain.ID, "2")
 }
 
 func TestProcessDrainSeparateReleasesExclusiveReservationsOnCompletion(t *testing.T) {
@@ -1676,6 +1683,22 @@ bond = "mol-voter"
 	}
 	if got, want := workStep.Metadata[beadmeta.SessionAffinityMetadataKey], "require"; got != want {
 		t.Errorf("work step gc.session_affinity = %q, want %q", got, want)
+	}
+}
+
+// assertDrainRecord checks the record that gc hook --claim reads to tell a
+// run's own progress from input that was already done: the root's input convoy
+// and the number of items the drain made of it.
+func assertDrainRecord(t *testing.T, store beads.Store, drainID string, wantCount string) {
+	t.Helper()
+	drain := mustGetBead(t, store, drainID)
+	root := mustGetBead(t, store, drain.Metadata["gc.root_bead_id"])
+	want := root.Metadata["gc.input_convoy_id"]
+	if got := drain.Metadata["gc.drain_parent_convoy_id"]; want == "" || got != want {
+		t.Fatalf("gc.drain_parent_convoy_id = %q, want the root's input convoy %q", got, want)
+	}
+	if got := drain.Metadata["gc.drain_count"]; got != wantCount {
+		t.Fatalf("gc.drain_count = %q, want %s", got, wantCount)
 	}
 }
 
