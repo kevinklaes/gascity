@@ -1,7 +1,9 @@
 # CI on our Forgejo runners
 
 This directory belongs to our fork, `kevinklaes/gascity`. Upstream doesn't have
-it, so upstream merges don't touch it.
+it, so a normal upstream merge doesn't touch it. A gc upgrade starts from
+upstream's tree, so there it has to be put back: see "Moving it with a gc
+upgrade".
 
 `main` is our build: an upstream release plus our fixes. Upstream's own main is
 the branch `upstream-main`; nothing runs there.
@@ -14,7 +16,7 @@ the branch `upstream-main`; nothing runs there.
 
 | Job | What it does | Runner |
 | --- | --- | --- |
-| Build, vet and fast tests | `make build`, `make vet`, `make test-fast-parallel` | `CI_RUNS_ON_E2E`, else `["big"]` |
+| Build, vet and fast tests | `make build`, `make vet-go`, `make test-fast-parallel` | `CI_RUNS_ON_E2E`, else `["big"]` |
 | zizmor | Audits the workflow files in this directory | `CI_RUNS_ON`, else `["small"]` |
 
 The runner names are Actions variables. The Go job must never run on `small`:
@@ -44,12 +46,25 @@ there.
 
 ## Moving it with a gc upgrade
 
-1. Merge the upstream release tag into `main` through a pull request. Keep
-   `.forgejo/` as it is.
-2. Go comes from `go.mod`, and dolt and bd come from `deps.env`. They move with
-   the upgrade.
-3. Check these by hand, because nothing updates them for us: the commit SHAs of
+1. Make a branch `upgrade/<version>` from `main`. Pull requests into it run the
+   same CI as `main`.
+2. Start with a merge commit that has exactly the release tag's tree and two
+   parents: the branch, then the tag. Make it with `git commit-tree`.
+   `git merge -s ours` is wrong here, because it keeps our tree.
+3. Bring `.forgejo/` back, and then our patches, through pull requests into the
+   branch. The last pull request goes from the branch to `main`.
+4. Merge the pull request with that merge commit, and the last one, with a merge
+   commit. Never squash or rebase them: git would no longer know the tag as an
+   ancestor, and the next upgrade would conflict everywhere.
+5. Go comes from `go.mod`, and dolt and bd come from `deps.env`. They move with
+   the upgrade. Don't write their versions here.
+6. Check what each `make` target that our workflows call does in the new release.
+   The name can stay while the command changes: in 1.6, `make vet` and
+   `make test-acceptance` moved to Bazel, which our runners don't have. We call
+   `make vet-go` and `make test-acceptance-go` instead.
+7. Check these by hand, because nothing updates them for us: the commit SHAs of
    `actions/checkout` and `actions/setup-go`, and `ZIZMOR_VERSION`.
+8. Check the list "Tests that don't run here" against the new release.
 
 ## The pre-push hook stays bypassed
 
@@ -57,6 +72,15 @@ Upstream's `.githooks/pre-push` runs `make test-fast-parallel` before a push. We
 keep the file as upstream has it, but this rig's `core.hooksPath` skips it, so
 the suite doesn't run on the laptop. CI runs the same target instead. Locally,
 run only the tests of the packages you changed.
+
+The pre-commit hook does run. For staged Go files it first formats them with
+`golangci-lint`, which must be on `PATH` at the version pinned in the `Makefile`.
+Then it calls `make lint-changed`, which needs Bazel since 1.6. Without Bazel,
+try the commit once. If Bazel is the only reason that it fails, run `gofmt -l` on
+the changed files and `go vet` on their packages, then commit with `--no-verify`
+and say so in the pull request.
+The hook also regenerates the API and config files, so if the change touches
+those, run the generators in `.githooks/pre-commit` by hand.
 
 ## No Renovate
 
@@ -68,9 +92,10 @@ upstream's and stays as it is.
 
 Open the step "Show what failed". It prints the end of each failed test log,
 then every failed test with the lines that say why. The test runner's own output
-shows only the first 240 lines of a failed log, which often leaves the failure
-out. If that step is empty, the failure is in the output of the step that
-failed.
+is shorter: for each failed job at most 40 lines, either its `--- FAIL:` lines
+with the two lines after each, or the end of the log if it has none. That names
+the test but often leaves out the reason. If the step "Show what failed" is
+empty, the failure is in the output of the step that failed.
 
 A run that hangs stops at the 90-minute limit of "Fast tests". Every 5 minutes
 that step prints the memory in use and the largest processes, and "Show what
@@ -80,9 +105,9 @@ The step "Memory used" shows whether the job ran out of memory: look for
 `oom_kill` above 0 in `memory.events`.
 
 Compiling the `cmd/gc` test package is the peak. Without a limit it takes over
-6 GiB (measured on macOS), more than the job has, so "Fast tests" gives the Go
-build tools a memory limit through `GOFLAGS`. If that package outgrows the
-limit, the runner needs more memory.
+6 GiB (measured on macOS with 1.5.3), more than the job has, so "Fast tests"
+gives the Go build tools a memory limit through `GOFLAGS`. If that package
+outgrows the limit, the runner needs more memory.
 
 Agents can read the log with `bin/forgejo-ci-log` from the aurora repo.
 
@@ -98,13 +123,12 @@ it. These are the known skips:
 
 | Not run | Why |
 | --- | --- |
-| The `genclient` drift test | `oapi-codegen` isn't installed. The check belongs to `make spec-ci` |
 | Live `herdr` and `claude` tests | Upstream made them opt-in |
 | `TestPokeActivityRealTmux` | Opt-in: needs `GC_TMUX_INTEGRATION=1` |
 | `TestMCPMailConformanceLive` | Opt-in: needs `GC_TEST_MCP_MAIL` |
 | `TestPackRegistryLiveGascityPacksCatalog` | Opt-in: needs `GC_TEST_GASCITY_PACKS_REGISTRY` |
 | The Postgres case of `TestMetadataEmptyStringClearContract` | Always skips: upstream hasn't written it yet |
-| `TestConn_ExecOverRealLocalhost` | Needs passwordless ssh to localhost |
+| The eight `cmd/gc` mount-namespace tests: those in `dolt_leak_guard_mntns_test.go` that call `startMntnsVictim`, and those in `tmux_leak_guard_mntns_test.go` that call `startTmuxServerInPrivateTmp` | They need `bwrap`, which we don't install. With it they would still skip if the job container can't make a mount namespace |
 | Process-backed `cmd/gc` tests | The fast set turns them off with `GC_FAST_UNIT=1`. They belong to `make test-cmd-gc-process-parallel`, which runs at night |
 | `loadavg.default_path_opens_proc_loadavg` in `scripts/test-local-concurrency.sh`, and `TestSpoolSweepCapsSuccessfulPhysicalDirectoryOpenatCalls` | They need `strace`, which we don't install: with it, the first one failed in the job container because the trace didn't show the file |
 | The six `internal/workspacesvc` tests that start a real orphan (`spawnOrphanForTest`) | They need orphans to go to PID 1. Here `tini` adopts them, because PID 1 in the job container is `sleep`, which never reaps |

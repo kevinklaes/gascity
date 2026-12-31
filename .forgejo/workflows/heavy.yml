@@ -69,8 +69,9 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.forgejo/actions/setup # zizmor: ignore[self-repository]
+      # Not `make test-acceptance`: since 1.6 that needs Bazel.
       - name: Acceptance tests (Tier A)
-        run: tini -s -- make test-acceptance ACCEPTANCE_TIMEOUT=30m ACCEPTANCE_GO_TEST_FLAGS=-p=2
+        run: tini -s -- make test-acceptance-go ACCEPTANCE_TIMEOUT=30m ACCEPTANCE_GO_TEST_FLAGS=-p=2
       - name: Bead storage integration tests
         if: ${{ !cancelled() }}
         run: tini -s -- make test-integration-bdstore
