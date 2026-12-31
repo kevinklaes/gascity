@@ -1003,7 +1003,7 @@ func TestStartCreatesPodsAndWaits(t *testing.T) {
 		ProcessNames: []string{"claude"},
 		Env: map[string]string{
 			"GC_AGENT": "mayor",
-			"GC_CITY":  "/workspace",
+			"GC_CITY":  "/city",
 		},
 	}
 	err := p.Start(context.Background(), "gc-test-agent", cfg)
@@ -1054,7 +1054,7 @@ func TestStartDetectsStalePod(t *testing.T) {
 		ProcessNames: []string{"claude"},
 		Env: map[string]string{
 			"GC_AGENT": "mayor",
-			"GC_CITY":  "/workspace",
+			"GC_CITY":  "/city",
 		},
 	}
 	err := p.Start(context.Background(), "gc-test-agent", cfg)
@@ -1086,7 +1086,7 @@ func TestStartRejectsExistingLiveSession(t *testing.T) {
 	cfg := runtime.Config{
 		Command:      "claude",
 		ProcessNames: []string{"claude"},
-		Env:          map[string]string{"GC_AGENT": "mayor", "GC_CITY": "/workspace"},
+		Env:          map[string]string{"GC_AGENT": "mayor", "GC_CITY": "/city"},
 	}
 	err := p.Start(context.Background(), "gc-test-agent", cfg)
 	if err == nil {
@@ -1118,7 +1118,7 @@ func TestStartTreatsYoungPodWithDeadTmuxAsInitializing(t *testing.T) {
 	cfg := runtime.Config{
 		Command:      "claude",
 		ProcessNames: []string{"claude"},
-		Env:          map[string]string{"GC_AGENT": "mayor", "GC_CITY": "/workspace"},
+		Env:          map[string]string{"GC_AGENT": "mayor", "GC_CITY": "/city"},
 	}
 	err := p.Start(context.Background(), "gc-test-agent", cfg)
 	if err == nil {
@@ -1170,7 +1170,7 @@ func TestStartDeletesOldPodWithDeadTmux(t *testing.T) {
 		ProcessNames: []string{"claude"},
 		Env: map[string]string{
 			"GC_AGENT": "mayor",
-			"GC_CITY":  "/workspace",
+			"GC_CITY":  "/city",
 		},
 	}
 	_ = p.Start(context.Background(), "gc-test-agent", cfg)
@@ -2886,7 +2886,7 @@ func TestStartDetectsImmediateSessionDeath(t *testing.T) {
 
 	cfg := runtime.Config{
 		Command:      "claude --resume stale-key",
-		Env:          map[string]string{"GC_AGENT": "deacon", "GC_CITY": "/workspace"},
+		Env:          map[string]string{"GC_AGENT": "deacon", "GC_CITY": "/city"},
 		ProcessNames: []string{"claude"},
 	}
 	err := p.Start(context.Background(), "gc-test-agent", cfg)
@@ -2942,7 +2942,7 @@ func TestStartAllowsOneShotLifecycleCommands(t *testing.T) {
 
 			cfg := runtime.Config{
 				Command:   tt.command,
-				Env:       map[string]string{"GC_AGENT": "hyperscale/worker", "GC_CITY": "/workspace"},
+				Env:       map[string]string{"GC_AGENT": "hyperscale/worker", "GC_CITY": "/city"},
 				Lifecycle: runtime.LifecycleOneShot,
 				Nudge:     "Check your hook for work.",
 			}
@@ -2984,7 +2984,7 @@ func TestStartChecksLivenessForScriptCommandWithoutOneShotLifecycle(t *testing.T
 
 	cfg := runtime.Config{
 		Command: "gc agent-script --script /workspace/rig/assets/scripts/hyperscale-worker.yaml",
-		Env:     map[string]string{"GC_AGENT": "hyperscale/worker", "GC_CITY": "/workspace"},
+		Env:     map[string]string{"GC_AGENT": "hyperscale/worker", "GC_CITY": "/city"},
 		Nudge:   "Check your hook for work.",
 	}
 	err := p.Start(context.Background(), "gc-test-agent", cfg)
@@ -3016,7 +3016,7 @@ func TestStartChecksLivenessForCustomCommandWithSetupAndNudgeHints(t *testing.T)
 
 	cfg := runtime.Config{
 		Command:      "custom-agent --interactive",
-		Env:          map[string]string{"GC_AGENT": "custom/worker", "GC_CITY": "/workspace"},
+		Env:          map[string]string{"GC_AGENT": "custom/worker", "GC_CITY": "/city"},
 		SessionSetup: []string{"printf setup-ready >/tmp/agent-ready"},
 		Nudge:        "Check your hook for work.",
 	}
@@ -3045,7 +3045,7 @@ func TestStartSucceedsWhenSessionStaysAlive(t *testing.T) {
 
 	cfg := runtime.Config{
 		Command:      "claude --session-id fresh-key",
-		Env:          map[string]string{"GC_AGENT": "deacon", "GC_CITY": "/workspace"},
+		Env:          map[string]string{"GC_AGENT": "deacon", "GC_CITY": "/city"},
 		ProcessNames: []string{"claude"},
 	}
 	err := p.Start(context.Background(), "gc-test-agent", cfg)
@@ -3078,7 +3078,7 @@ func TestStartHonorsCancellationDuringPostStartSettle(t *testing.T) {
 
 	cfg := runtime.Config{
 		Command:      "claude --session-id fresh-key",
-		Env:          map[string]string{"GC_AGENT": "deacon", "GC_CITY": "/workspace"},
+		Env:          map[string]string{"GC_AGENT": "deacon", "GC_CITY": "/city"},
 		ProcessNames: []string{"claude"},
 	}
 
@@ -3110,7 +3110,7 @@ func TestStartSendsNudge(t *testing.T) {
 		Command: "claude --settings .gc/settings.json",
 		Env: map[string]string{
 			"GC_AGENT": "deacon",
-			"GC_CITY":  "/workspace",
+			"GC_CITY":  "/city",
 		},
 		Nudge: "Run 'gc prime' to check patrol status.",
 	}
@@ -3155,7 +3155,7 @@ func TestStartSkipsNudgeWhenEmpty(t *testing.T) {
 		Command: "claude --settings .gc/settings.json",
 		Env: map[string]string{
 			"GC_AGENT": "mayor",
-			"GC_CITY":  "/workspace",
+			"GC_CITY":  "/city",
 		},
 	}
 	err := p.Start(context.Background(), "gc-test-agent", cfg)

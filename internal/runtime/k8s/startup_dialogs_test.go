@@ -320,7 +320,7 @@ func dialogStartConfig() runtime.Config {
 		Command:      "claude --settings .gc/settings.json",
 		ProcessNames: []string{"claude"},
 		Nudge:        startupNudge,
-		Env:          map[string]string{"GC_CITY": "/workspace"},
+		Env:          map[string]string{"GC_CITY": "/city"},
 	}
 }
 
@@ -787,7 +787,7 @@ var dialogOps = map[string]func(context.Context, *Provider, runtime.Config) erro
 // repository, which the pod names /workspace/rig/ga-1-fix.
 func worktreeDialogConfig() runtime.Config {
 	cfg := dialogStartConfig()
-	cfg.WorkDir = "/workspace/rig/ga-1-fix"
+	cfg.WorkDir = "/city/rig/ga-1-fix"
 	return cfg
 }
 

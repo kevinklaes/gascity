@@ -41,7 +41,7 @@ func staleProbeConfig() runtime.Config {
 	return runtime.Config{
 		Command:      "claude",
 		ProcessNames: []string{"claude"},
-		Env:          map[string]string{"GC_AGENT": "mayor", "GC_CITY": "/workspace"},
+		Env:          map[string]string{"GC_AGENT": "mayor", "GC_CITY": "/city"},
 	}
 }
 
