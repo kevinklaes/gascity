@@ -45,8 +45,10 @@ func TestProbeEndpointDeclinesEveryMarkerWithoutBuildingIO(t *testing.T) {
 			newIO := func(_ int, _ string) ProbeIO {
 				built++
 				return ProbeIO{
-					Session: func(context.Context) (Cursors, error) { return Cursors{Main: 66, Ignored: 26}, nil },
-					Dial:    func(context.Context) error { t.Error("confirming dial on a served session"); return nil },
+					Session: func(context.Context) (CursorReport, error) {
+						return CursorReport{Cursors: Cursors{Main: 66, Ignored: 26}}, nil
+					},
+					Dial: func(context.Context) error { t.Error("confirming dial on a served session"); return nil },
 				}
 			}
 			result := probeEndpointWith(context.Background(), markedEndpoint(45123, tc.proto), "beads", newIO)

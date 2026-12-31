@@ -6,12 +6,13 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/gastownhall/gascity/internal/api/apierr"
+	"github.com/gastownhall/gascity/internal/reconcilekey"
 	"github.com/gastownhall/gascity/internal/session"
 )
 
@@ -122,28 +123,8 @@ func TestHandleSessionCreateRefusesDemandOnlySingletonAgent(t *testing.T) {
 	assertNoSessionBeads(t, fs)
 }
 
-// A max = 1 pool with a session floor (min_active_sessions = 1) keeps its one
-// session running without demand, so it is not demand-only and an API create
-// still returns 202.
-func TestHumaHandleSessionCreateAcceptsSingletonWithSessionFloor(t *testing.T) {
-	fs := newSessionFakeState(t)
-	fs.cfg.Agents[0].MinActiveSessions = intPtr(1)
-	fs.cfg.NamedSessions = nil
-	srv := New(&commandableWaiterState{fakeState: fs})
-
-	out, err := srv.humaHandleSessionCreate(context.Background(), &SessionCreateInput{
-		Body: sessionCreateBody{Kind: "agent", Name: "myrig/worker"},
-	})
-	if err != nil {
-		t.Fatalf("humaHandleSessionCreate(min=1 singleton): %v", err)
-	}
-	if out.Status != http.StatusAccepted {
-		t.Fatalf("status = %d, want %d", out.Status, http.StatusAccepted)
-	}
-}
-
 // createDemandOnlyPoolSession seeds the controller-owned pool session of the
-// demand-only singleton myrig/worker, asleep.
+// demand-only singleton myrig/worker, asleep under a user hold.
 func createDemandOnlyPoolSession(t *testing.T, fs *fakeState) string {
 	t.Helper()
 	fs.cfg.Agents[0].MinActiveSessions = intPtr(0)
@@ -160,43 +141,39 @@ func createDemandOnlyPoolSession(t *testing.T, fs *fakeState) string {
 	return b.ID
 }
 
-// assertWakeRecordedHoldCleared pins SESSION-RECON-019's wake contract: the
-// wake is recorded and its hold cleared even though the session will not
-// start, exactly as `gc session wake` does, so a held or quarantined
-// demand-only session can still be un-held over the API.
-func assertWakeRecordedHoldCleared(t *testing.T, fs *fakeState, id string) {
+// assertWakeRecorded checks that a refused wake still recorded the wake, as
+// `gc session wake` does (SESSION-RECON-019): its hold is cleared, so the
+// session is free to start the next time the pool has work for it.
+func assertWakeRecorded(t *testing.T, fs *fakeState, id string) {
 	t.Helper()
 	got, err := fs.cityBeadStore.Get(id)
 	if err != nil {
 		t.Fatalf("Get(%s): %v", id, err)
 	}
-	if got.Metadata["wake_request"] == "" {
-		t.Fatal("wake_request is empty after the wake; the wake must be recorded before it is refused")
-	}
 	if got.Metadata["held_until"] != "" || got.Metadata["sleep_reason"] != "" {
-		t.Fatalf("held_until = %q sleep_reason = %q after the wake, want the hold cleared", got.Metadata["held_until"], got.Metadata["sleep_reason"])
+		t.Fatalf("held_until = %q, sleep_reason = %q after the wake, want the hold cleared", got.Metadata["held_until"], got.Metadata["sleep_reason"])
 	}
 }
 
-// assertCompatDemandOnlyCode pins that the compatibility routes report the same
-// demand-only-singleton code as the Huma routes.
-func assertCompatDemandOnlyCode(t *testing.T, detail string) {
+// assertSessionEnqueued checks that a refused wake handed the session to the
+// reconciler, which owns any start the recorded wake leads to.
+func assertSessionEnqueued(t *testing.T, fs *fakeState, id string) {
 	t.Helper()
-	if !strings.HasPrefix(detail, apierr.DemandOnlySingleton.Code+": ") {
-		t.Fatalf("detail = %q, want the %q code prefix", detail, apierr.DemandOnlySingleton.Code)
+	want := reconcilekey.Session(id).Normalize()
+	if !slices.Contains(fs.enqueuedKeys(), want) {
+		t.Fatalf("enqueued keys = %v after the refused wake, want %v", fs.enqueuedKeys(), want)
 	}
 }
 
-// #6858: `gc session wake` records the wake and then reports that a
-// demand-only singleton's pool session will not start; the API wake must do
-// the same, with a dedicated code clients can tell apart from a malformed
-// request.
+// #6858: `gc session wake` records the wake (clearing holds) and then reports
+// that a demand-only singleton's pool session will not start; the API wake
+// does the same, with the wake's one will-not-start code.
 func TestHumaHandleSessionWakeRefusesDemandOnlySingletonSession(t *testing.T) {
 	fs := newSessionFakeState(t)
 	id := createDemandOnlyPoolSession(t, fs)
 	srv := New(fs)
 
-	_, err := srv.humaHandleSessionWake(context.Background(), &SessionIDInput{ID: id})
+	_, err := srv.humaHandleSessionWake(context.Background(), &SessionControlInput{ID: id})
 	if err == nil {
 		t.Fatal("humaHandleSessionWake() = nil error; want a refusal for a demand-only singleton session")
 	}
@@ -204,34 +181,17 @@ func TestHumaHandleSessionWakeRefusesDemandOnlySingletonSession(t *testing.T) {
 	if !errors.As(err, &problem) {
 		t.Fatalf("humaHandleSessionWake() error = %T %v, want *apierr.ErrorModel", err, err)
 	}
-	if problem.Status != http.StatusBadRequest || problem.Code != apierr.DemandOnlySingleton.Code {
-		t.Fatalf("problem = status %d code %q, want status %d code %q", problem.Status, problem.Code, http.StatusBadRequest, apierr.DemandOnlySingleton.Code)
+	// The wake's one "recorded but will not start" answer (CONTRACT v5.9 D8
+	// 7(a)): 409 wake-will-not-start for every refusal, this one included.
+	if problem.Status != http.StatusConflict || problem.Code != apierr.WakeWillNotStart.Code {
+		t.Fatalf("problem = status %d code %q, want status %d code %q", problem.Status, problem.Code, http.StatusConflict, apierr.WakeWillNotStart.Code)
 	}
 	assertDemandOnlyRefusalMessage(t, problem.Detail)
-	assertWakeRecordedHoldCleared(t, fs, id)
-}
-
-// The bead a pre-#6858 API create left behind sits start-pending: no provider
-// start is in flight, so only pool demand can start it and the wake is still
-// refused. Only a session already creating is spared the refusal.
-func TestHumaHandleSessionWakeRefusesStartPendingDemandOnlySingletonSession(t *testing.T) {
-	fs := newSessionFakeState(t)
-	id := createDemandOnlyPoolSession(t, fs)
-	if err := fs.cityBeadStore.SetMetadataBatch(id, map[string]string{
-		"state":                     string(session.StateStartPending),
-		"pending_create_claim":      "true",
-		"pending_create_started_at": time.Now().UTC().Format(time.RFC3339),
-	}); err != nil {
-		t.Fatalf("SetMetadataBatch(%s): %v", id, err)
+	if !strings.Contains(problem.Detail, "wake recorded") {
+		t.Fatalf("refusal detail = %q, want it to say the wake was recorded", problem.Detail)
 	}
-	srv := New(fs)
-
-	_, err := srv.humaHandleSessionWake(context.Background(), &SessionIDInput{ID: id})
-	var problem *apierr.ErrorModel
-	if !errors.As(err, &problem) || problem.Code != apierr.DemandOnlySingleton.Code {
-		t.Fatalf("humaHandleSessionWake() error = %v, want code %q", err, apierr.DemandOnlySingleton.Code)
-	}
-	assertWakeRecordedHoldCleared(t, fs, id)
+	assertWakeRecorded(t, fs, id)
+	assertSessionEnqueued(t, fs, id)
 }
 
 // The create refusal carries the same dedicated code.
@@ -267,5 +227,37 @@ func TestHandleSessionWakeRefusesDemandOnlySingletonSession(t *testing.T) {
 	}
 	assertDemandOnlyRefusalMessage(t, problem.Detail)
 	assertCompatDemandOnlyCode(t, problem.Detail)
-	assertWakeRecordedHoldCleared(t, fs, id)
+	assertWakeRecorded(t, fs, id)
+	assertSessionEnqueued(t, fs, id)
+}
+
+// assertCompatDemandOnlyCode checks that a compatibility route names the same
+// registered problem code as the Huma routes, as its detail prefix.
+func assertCompatDemandOnlyCode(t *testing.T, detail string) {
+	t.Helper()
+	if want := apierr.DemandOnlySingleton.Code + ": "; !strings.HasPrefix(detail, want) {
+		t.Fatalf("compat refusal detail = %q, want prefix %q (the Huma routes' code)", detail, want)
+	}
+}
+
+// POST /session/{id}/pin refuses a demand-only singleton's pool session,
+// writing nothing, as gc session pin does (#6858, the #7742 review): the
+// reconciler never reads pin_awake for one.
+func TestHumaHandleSessionPinRefusesDemandOnlySingletonSession(t *testing.T) {
+	fs := newSessionFakeState(t)
+	id := createDemandOnlyPoolSession(t, fs)
+	srv := New(fs)
+
+	_, err := srv.humaHandleSessionPin(context.Background(), &SessionIDInput{ID: id})
+	var problem *apierr.ErrorModel
+	if !errors.As(err, &problem) || problem.Code != apierr.DemandOnlySingleton.Code {
+		t.Fatalf("humaHandleSessionPin() error = %v, want code %q", err, apierr.DemandOnlySingleton.Code)
+	}
+	assertDemandOnlyRefusalMessage(t, problem.Detail)
+	if got, _ := fs.cityBeadStore.Get(id); got.Metadata["pin_awake"] != "" {
+		t.Fatalf("pin_awake = %q, want nothing written", got.Metadata["pin_awake"])
+	}
+	if _, err := srv.humaHandleSessionUnpin(context.Background(), &SessionIDInput{ID: id}); err != nil {
+		t.Fatalf("humaHandleSessionUnpin() = %v, want an unpin taken", err)
+	}
 }

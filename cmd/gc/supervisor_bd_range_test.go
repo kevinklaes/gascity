@@ -3,81 +3,115 @@ package main
 import (
 	"bytes"
 	"context"
-	"errors"
+	"fmt"
+	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/supervisor"
 )
 
 // A supervisor that boots a city (after a reboot, say) with a bd outside the
-// supported range refuses the city the way `gc start` does, with WI-1's
-// message, instead of failing later in an obscure way. GC_BD_VERSION_GUARD=warn
-// is honored as it is by `gc start`.
+// supported range refuses the city with the shared out-of-range message
+// (bdOutOfRangeError) instead of failing later in an obscure way. Exactly
+// GC_BD_VERSION_GUARD=warn downgrades the refusal to a warning, as it does for
+// gc start. PHASE3 P3-08 (FP-04b).
 
-// stubSupervisorBDRange stubs bd on PATH for the supervisor's range check:
-// version answers `bd version`, and stat always fails so the version cache
-// never carries a verdict across tests.
-func stubSupervisorBDRange(t *testing.T, version *string) *int {
+// newSupervisorBDRangeCity writes a city whose stores run bd (GC_BEADS=bd)
+// and returns its path. body is appended to city.toml.
+func newSupervisorBDRangeCity(t *testing.T, body string) string {
 	t.Helper()
-	stubBdRangeDeps(t, "", "dolt version "+bd14DoltMinVersion)
-	resetBDVersionCache()
-	t.Cleanup(resetBDVersionCache)
-	oldStat := bdVersionStat
-	bdVersionStat = func(string) (os.FileInfo, error) { return nil, os.ErrNotExist }
-	t.Cleanup(func() { bdVersionStat = oldStat })
-	runs := 0
-	old := initRunVersion
-	initRunVersion = func(binary string, _ ...string) (string, error) {
-		if binary == "bd" {
-			runs++
-			return *version, nil
-		}
-		return old(binary)
+	t.Setenv("GC_BEADS", "bd")
+	t.Setenv("BD_BIN", "")
+	city := t.TempDir()
+	if err := os.WriteFile(filepath.Join(city, "city.toml"), []byte("[workspace]\nname = \"c\"\n"+body), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	t.Cleanup(func() { initRunVersion = old })
-	return &runs
+	return city
 }
 
 func TestSupervisorBDRangeCheck(t *testing.T) {
 	tests := []struct {
 		name    string
 		version string
-		warn    bool
-		wantErr bool
+		guard   string
+		wantErr string
 		wantLog string
 	}{
-		{name: "1.3 in range", version: "bd version 1.3.4 (Homebrew)"},
-		{name: "1.4 in range", version: "bd version 1.4.0-rc.4"},
-		{name: "below floor", version: "bd version 1.2.2", wantErr: true},
-		{name: "at ceiling", version: "bd version 1.5.0", wantErr: true},
-		{name: "ceiling prerelease", version: "bd version 1.5.0-rc.1", wantErr: true},
-		{name: "unparsed dev build", version: "bd version dev"},
-		{name: "warn override", version: "bd version 1.5.0", warn: true, wantLog: "gc supervisor: city 'c': warning: bd v1.5.0 is not supported: this gc supports bd >= 1.3.0 and < 1.5.0; continuing because GC_BD_VERSION_GUARD=warn"},
+		{name: "1.3 below floor", version: "bd version 1.3.4 (Homebrew)", wantErr: "bd (found v1.3.4; this gc supports bd >= 1.4.0 and < 1.6.0); install a bd 1.4.x or 1.5.x release; "},
+		{name: "1.4 in range", version: "bd version 1.4.0"},
+		{name: "1.4 prerelease in range", version: "bd version 1.4.0-rc.4"},
+		{name: "1.5 in range", version: "bd version 1.5.0"},
+		{name: "1.5 prerelease in range", version: "bd version 1.5.0-rc.1"},
+		{name: "below floor", version: "bd version 1.2.2", wantErr: "bd (found v1.2.2; this gc supports bd >= 1.4.0 and < 1.6.0); install a bd "},
+		{name: "at ceiling", version: "bd version 1.6.0", wantErr: "bd (found v1.6.0; this gc supports bd >= 1.4.0 and < 1.6.0); install a bd "},
+		{name: "ceiling prerelease", version: "bd version 1.6.0-rc.1", wantErr: "bd (found v1.6.0-rc.1; this gc supports bd >= 1.4.0 and < 1.6.0)"},
+		{
+			name:    "unparsed dev build",
+			version: "bd version dev",
+			wantLog: `gc supervisor: city 'c': warning: bd version "bd version dev" is not a release version; skipping the bd version range check (this gc supports bd >= 1.4.0 and < 1.6.0)`,
+		},
+		{
+			name:    "warn override",
+			version: "bd version 1.6.0",
+			guard:   "warn",
+			wantLog: "gc supervisor: city 'c': warning: bd v1.6.0 is not supported (this gc supports bd >= 1.4.0 and < 1.6.0); continuing because GC_BD_VERSION_GUARD=warn",
+		},
+		{
+			name:    "warn override below floor",
+			version: "bd version 1.2.2",
+			guard:   "warn",
+			wantLog: "gc supervisor: city 'c': warning: bd v1.2.2 is not supported (this gc supports bd >= 1.4.0 and < 1.6.0); continuing because GC_BD_VERSION_GUARD=warn",
+		},
+		{
+			name:    "WARN is not warn",
+			version: "bd version 1.6.0",
+			guard:   "WARN",
+			wantErr: "bd (found v1.6.0; this gc supports bd >= 1.4.0 and < 1.6.0)",
+			wantLog: `gc supervisor: city 'c': warning: GC_BD_VERSION_GUARD="WARN" is not recognized and is ignored; only GC_BD_VERSION_GUARD=warn relaxes the bd version guard`,
+		},
+		{
+			name:    "trailing space is not warn",
+			version: "bd version 1.6.0",
+			guard:   "warn ",
+			wantErr: "bd (found v1.6.0; this gc supports bd >= 1.4.0 and < 1.6.0)",
+			wantLog: `gc supervisor: city 'c': warning: GC_BD_VERSION_GUARD="warn " is not recognized and is ignored; only GC_BD_VERSION_GUARD=warn relaxes the bd version guard`,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			version := tt.version
-			stubSupervisorBDRange(t, &version)
-			if tt.warn {
-				t.Setenv(bdVersionGuardEnv, "warn")
+			s := stubBDVersionPolicy(t)
+			s.set("bd", tt.version, nil)
+			if tt.guard != "" {
+				t.Setenv(bdVersionGuardEnv, tt.guard)
 			}
+			city := newSupervisorBDRangeCity(t, "")
 			var stderr bytes.Buffer
-			err := supervisorCheckBDRange(t.TempDir(), "c", &stderr)
-			if (err != nil) != tt.wantErr {
-				t.Fatalf("err = %v, wantErr %v", err, tt.wantErr)
-			}
-			if err != nil {
-				msg := err.Error()
-				for _, want := range []string{"is not supported: this gc supports bd >= 1.3.0 and < 1.5.0", bdOutOfRangeInstallHint} {
-					if !strings.Contains(msg, want) {
-						t.Fatalf("refusal %q lacks %q", msg, want)
-					}
+			err := supervisorCheckBDRange(city, "c", &stderr)
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Fatalf("supervisorCheckBDRange = %v, want the city to start", err)
 				}
-				if got := classifyInitFailureMessage("init: " + msg); got != initFailureStructural {
-					t.Fatalf("an out-of-range bd classifies as %v, want structural", got)
+			} else {
+				if err == nil {
+					t.Fatalf("supervisorCheckBDRange = nil, want a refusal containing %q", tt.wantErr)
+				}
+				msg := err.Error()
+				if !strings.Contains(msg, tt.wantErr) {
+					t.Fatalf("refusal %q lacks %q", msg, tt.wantErr)
+				}
+				if !isBDOutOfRangeMessage("init: " + msg) {
+					t.Fatalf("refusal %q is not recognized as an out-of-range bd", msg)
+				}
+				if !isStructuralInitFailureMessage("init: " + msg) {
+					t.Fatalf("an out-of-range bd must be a structural init failure: %q", msg)
+				}
+				if got := initFailureBackoffDelay(1, "init: "+msg); got != structuralInitFailureBackoff {
+					t.Fatalf("out-of-range backoff = %s, want the structural %s", got, structuralInitFailureBackoff)
 				}
 			}
 			if got := strings.TrimSpace(stderr.String()); got != tt.wantLog {
@@ -87,81 +121,50 @@ func TestSupervisorBDRangeCheck(t *testing.T) {
 	}
 }
 
+// The override warning is given once per bd binary, not on every city start
+// a long-lived supervisor makes.
+func TestSupervisorBDRangeCheckWarnsOnce(t *testing.T) {
+	s := stubBDVersionPolicy(t)
+	s.set("bd", "bd version 1.6.0", nil)
+	t.Setenv(bdVersionGuardEnv, "warn")
+	city := newSupervisorBDRangeCity(t, "")
+	var stderr bytes.Buffer
+	for i := 0; i < 3; i++ {
+		if err := supervisorCheckBDRange(city, "c", &stderr); err != nil {
+			t.Fatalf("start %d refused under %s=warn: %v", i, bdVersionGuardEnv, err)
+		}
+	}
+	if n := strings.Count(stderr.String(), "continuing because GC_BD_VERSION_GUARD=warn"); n != 1 {
+		t.Fatalf("override warned %d times, want once:\n%s", n, stderr.String())
+	}
+	if runs := s.runsOf("bd"); len(runs) != 1 {
+		t.Fatalf("bd version ran %d times for an unchanged binary, want once (cached): %q", len(runs), runs)
+	}
+}
+
 func TestSupervisorBDRangeCheckSkipsCitiesWithoutBD(t *testing.T) {
-	version := "bd version 1.5.0"
-	runs := stubSupervisorBDRange(t, &version)
+	s := stubBDVersionPolicy(t)
+	s.set("bd", "bd version 1.6.0", nil)
+	city := newSupervisorBDRangeCity(t, "")
 	t.Setenv("GC_BEADS", "file")
-	if err := supervisorCheckBDRange(t.TempDir(), "c", &bytes.Buffer{}); err != nil {
+	if err := supervisorCheckBDRange(city, "c", &bytes.Buffer{}); err != nil {
 		t.Fatalf("a city that does not use bd was refused for bd's version: %v", err)
 	}
-	if *runs != 0 {
-		t.Fatalf("a city that does not use bd ran `bd version` %d times", *runs)
+	if runs := s.runsOf("bd"); len(runs) != 0 {
+		t.Fatalf("a city that does not use bd ran `bd version` %d times", len(runs))
 	}
 
 	// bd missing entirely is left to the beads lifecycle, as before.
 	t.Setenv("GC_BEADS", "bd")
-	oldLookPath := initLookPath
-	initLookPath = func(string) (string, error) { return "", errors.New("not found") }
-	t.Cleanup(func() { initLookPath = oldLookPath })
-	if err := supervisorCheckBDRange(t.TempDir(), "c", &bytes.Buffer{}); err != nil {
+	s.mu.Lock()
+	s.missing["bd"] = true
+	s.mu.Unlock()
+	var stderr bytes.Buffer
+	if err := supervisorCheckBDRange(city, "c", &stderr); err != nil {
 		t.Fatalf("a missing bd is not a range refusal: %v", err)
 	}
-}
-
-func TestReconcileCitiesRefusesOutOfRangeBDAndRetriesOnBDSwap(t *testing.T) {
-	reg, cityPath := newWedgedInitCity(t)
-	cr := newCityRegistry()
-	key := canonicalTestPath(cityPath)
-	version := "bd version 1.5.0"
-	stubSupervisorBDRange(t, &version)
-	fp := bdBinaryFingerprint{Path: "/usr/bin/bd", Size: 1, ModTime: time.Unix(1700000000, 0)}
-	stubSupervisorBDFingerprint(t, &fp)
-	calls := stubSupervisorPrepare(t, func(int) error { return nil })
-
-	var stdout, stderr bytes.Buffer
-	reconcileCities(context.Background(), reg, cr, supervisor.PublicationConfig{}, &stdout, &stderr)
-	rec := initFailureRecordFor(cr, key)
-	if rec == nil || *calls != 1 {
-		t.Fatalf("first pass: record=%+v calls=%d, want one refused init (stderr: %s)", rec, *calls, stderr.String())
-	}
-	if !strings.Contains(rec.lastError, "bd v1.5.0 is not supported: this gc supports bd >= 1.3.0 and < 1.5.0") {
-		t.Fatalf("the refusal must carry WI-1's message, got %q", rec.lastError)
-	}
-	log := stderr.String()
-	for _, want := range []string{
-		"the city's bd (/usr/bin/bd) is outside the supported range",
-		"retries as soon as the bd binary changes",
-		"or set GC_BD_VERSION_GUARD=warn in the supervisor's environment",
-	} {
-		if !strings.Contains(log, want) {
-			t.Fatalf("the park must say what clears it (%q), not park silently:\n%s", want, log)
-		}
-	}
-	if wait := time.Until(rec.backoff); wait < structuralInitFailureBackoff-time.Minute {
-		t.Fatalf("out-of-range backoff = %s, want the structural hour (only a bd change clears it)", wait)
-	}
-	if strings.Contains(log, "beads lifecycle") || strings.Contains(log, "starting_bead_store") {
-		t.Fatalf("an out-of-range bd reached the beads lifecycle:\n%s", log)
-	}
-
-	// Same bd: parked, bd is not even asked again.
-	reconcileCities(context.Background(), reg, cr, supervisor.PublicationConfig{}, &stdout, &stderr)
-	if *calls != 1 {
-		t.Fatalf("an out-of-range park retried with the same bd (calls=%d)", *calls)
-	}
-
-	// The operator installs another bd (still out of range here, so the test
-	// never reaches a real bd lifecycle): the park clears at once and the new
-	// version is what is reported.
-	version = "bd version 1.2.2"
-	fp = bdBinaryFingerprint{Path: "/usr/bin/bd", Size: 2, ModTime: time.Unix(1700000600, 0)}
-	stderr.Reset()
-	reconcileCities(context.Background(), reg, cr, supervisor.PublicationConfig{}, &stdout, &stderr)
-	if *calls != 2 {
-		t.Fatalf("a bd swap did not clear the out-of-range park (calls=%d; stderr: %s)", *calls, stderr.String())
-	}
-	if rec = initFailureRecordFor(cr, key); rec == nil || !strings.Contains(rec.lastError, "bd v1.2.2 is not supported") {
-		t.Fatalf("after the swap the refusal must name the new bd: %+v", rec)
+	if stderr.Len() != 0 {
+		t.Fatalf("a missing bd logged %q, want nothing from the range check", stderr.String())
 	}
 }
 
@@ -169,61 +172,140 @@ func TestReconcileCitiesRefusesOutOfRangeBDAndRetriesOnBDSwap(t *testing.T) {
 // starts whatever bd is on PATH, and a city that pins an unsupported bd is
 // refused despite a supported bd on PATH, with a fix that names the pin.
 func TestSupervisorBDRangeCheckJudgesThePinnedBD(t *testing.T) {
+	pin := filepath.Join(t.TempDir(), "bd")
+	writeExecutable(t, pin, "#!/bin/sh\nexit 0\n")
+	pinBody := fmt.Sprintf("[workspace.env]\nBD_BIN = %q\n", pin)
+
 	t.Run("supported pin, unsupported bd on PATH", func(t *testing.T) {
-		p := stubBDPair(t, "bd version 1.5.0", "bd version 1.4.0")
-		if err := supervisorCheckBDRange(p.pinnedCity(t), "c", &bytes.Buffer{}); err != nil {
+		s := stubBDVersionPolicy(t)
+		s.set("bd", "bd version 1.6.0", nil)
+		s.set(pin, "bd version 1.4.0", nil)
+		if err := supervisorCheckBDRange(newSupervisorBDRangeCity(t, pinBody), "c", &bytes.Buffer{}); err != nil {
 			t.Fatalf("a city pinning bd 1.4.0 was refused for the bd on PATH: %v", err)
+		}
+		if runs := s.runsOf("bd"); len(runs) != 0 {
+			t.Fatalf("a pinned city read the bd on PATH: %q", runs)
 		}
 	})
 	t.Run("unsupported pin, supported bd on PATH", func(t *testing.T) {
-		p := stubBDPair(t, "bd version 1.3.4", "bd version 1.5.0")
-		err := supervisorCheckBDRange(p.pinnedCity(t), "c", &bytes.Buffer{})
-		if err == nil || !strings.Contains(err.Error(), "bd v1.5.0 is not supported") || !strings.Contains(err.Error(), p.pinBD) {
-			t.Fatalf("err = %v, want the pinned bd 1.5.0 refused with a fix naming %s", err, p.pinBD)
+		s := stubBDVersionPolicy(t)
+		s.set("bd", "bd version 1.4.0", nil)
+		s.set(pin, "bd version 1.6.0", nil)
+		err := supervisorCheckBDRange(newSupervisorBDRangeCity(t, pinBody), "c", &bytes.Buffer{})
+		if err == nil || !strings.Contains(err.Error(), "found v1.6.0") || !strings.Contains(err.Error(), "this city runs its pinned bd "+pin) {
+			t.Fatalf("err = %v, want the pinned bd 1.6.0 refused with a fix naming %s", err, pin)
 		}
-		if got := classifyInitFailureMessage("init: " + err.Error()); got != initFailureStructural {
-			t.Fatalf("an out-of-range pinned bd classifies as %v, want structural", got)
+		if !isStructuralInitFailureMessage("init: " + err.Error()) {
+			t.Fatalf("an out-of-range pinned bd must be a structural init failure: %v", err)
 		}
 	})
 }
 
-// A supervised city that pins an out-of-range bd is refused by its pin, and
-// only a change to the pinned binary clears the park: a new bd on PATH is not
-// the bd it runs.
-func TestReconcileCitiesRefusesAPinnedOutOfRangeBDUntilItsPinChanges(t *testing.T) {
-	reg, cityPath := newWedgedInitCity(t)
+// bdRangeInitFailureRecord returns a copy of path's init failure record.
+func bdRangeInitFailureRecord(cr *cityRegistry, path string) *initFailRecord {
+	var rec *initFailRecord
+	cr.ReadCallback(func(
+		_ map[string]*managedCity,
+		_ map[string]cityInitProgress,
+		initFailures map[string]*initFailRecord,
+		_ map[string]*panicRecord,
+	) {
+		if r := initFailures[path]; r != nil {
+			cp := *r
+			rec = &cp
+		}
+	})
+	return rec
+}
+
+// A supervised city on an out-of-range bd is refused before anything runs
+// bd, parked as a structural failure, and the park line names the override.
+func TestReconcileCitiesRefusesOutOfRangeBD(t *testing.T) {
+	cityPath, reg := newLockOrderCity(t)
+	t.Setenv("GC_BEADS", "bd")
+	t.Setenv("BD_BIN", "")
+	s := stubBDVersionPolicy(t)
+	s.set("bd", "bd version 1.6.0", nil)
 	cr := newCityRegistry()
 	key := canonicalTestPath(cityPath)
-	p := stubBDPair(t, "bd version 1.3.4", "bd version 1.5.0")
-	p.pinIn(t, cityPath)
-	calls := stubSupervisorPrepare(t, func(int) error { return nil })
 
 	var stdout, stderr bytes.Buffer
 	reconcileCities(context.Background(), reg, cr, supervisor.PublicationConfig{}, &stdout, &stderr)
-	rec := initFailureRecordFor(cr, key)
-	if rec == nil || *calls != 1 {
-		t.Fatalf("first pass: record=%+v calls=%d, want one refused init (stderr: %s)", rec, *calls, stderr.String())
+	rec := bdRangeInitFailureRecord(cr, key)
+	if rec == nil || rec.count != 1 {
+		t.Fatalf("first pass: record=%+v, want one refused init (stderr: %s)", rec, stderr.String())
 	}
-	if !strings.Contains(rec.lastError, "bd v1.5.0 is not supported") || !strings.Contains(rec.lastError, p.pinBD) {
-		t.Fatalf("the refusal must judge the pinned bd 1.5.0 and name the pin, got %q", rec.lastError)
+	if !strings.Contains(rec.lastError, "bd (found v1.6.0; this gc supports bd >= 1.4.0 and < 1.6.0)") {
+		t.Fatalf("the refusal must carry the shared out-of-range message, got %q", rec.lastError)
+	}
+	log := stderr.String()
+	for _, want := range []string{
+		"gc supervisor: city 'lock-city': STRUCTURAL init failure: the city's bd is outside the supported range",
+		"or set GC_BD_VERSION_GUARD=warn in the supervisor's environment",
+	} {
+		if !strings.Contains(log, want) {
+			t.Fatalf("the park must say what clears it (%q):\n%s", want, log)
+		}
+	}
+	if wait := time.Until(rec.backoff); wait < structuralInitFailureBackoff-time.Minute {
+		t.Fatalf("out-of-range backoff = %s, want the structural %s", wait, structuralInitFailureBackoff)
+	}
+	if strings.Contains(log, "beads lifecycle") || strings.Contains(log, "starting_bead_store") {
+		t.Fatalf("an out-of-range bd reached the beads lifecycle:\n%s", log)
 	}
 
-	writeExecutable(t, p.pathBD, "#!/bin/sh\n# a newer bd on PATH\nexit 1\n")
+	// Same bd, same city.toml: parked, bd is not asked again.
 	reconcileCities(context.Background(), reg, cr, supervisor.PublicationConfig{}, &stdout, &stderr)
-	if *calls != 1 {
-		t.Fatalf("a bd swap on PATH cleared the park of a city that pins another bd (calls=%d)", *calls)
+	if rec = bdRangeInitFailureRecord(cr, key); rec == nil || rec.count != 1 {
+		t.Fatalf("an out-of-range park retried inside its backoff: %+v", rec)
 	}
+	if runs := s.runsOf("bd"); len(runs) != 1 {
+		t.Fatalf("bd version ran %d times, want once: %q", len(runs), runs)
+	}
+}
 
-	// Replacing the pinned binary clears the park at once (still out of range
-	// here, so the test never reaches a real bd lifecycle).
-	p.pinLine = "bd version 1.2.2"
-	writeExecutable(t, p.pinBD, "#!/bin/sh\n# the replaced pin\nexit 1\n")
-	stderr.Reset()
+// Under exactly GC_BD_VERSION_GUARD=warn the supervisor's range check lets
+// the city past it; the start then fails or proceeds on its own merits, never
+// on bd's version.
+func TestReconcileCitiesProceedsOnOutOfRangeBDUnderWarn(t *testing.T) {
+	cityPath, reg := newLockOrderCity(t)
+	t.Setenv("GC_BEADS", "bd")
+	t.Setenv("BD_BIN", "")
+	s := stubBDVersionPolicy(t)
+	s.set("bd", "bd version 1.6.0", nil)
+	t.Setenv(bdVersionGuardEnv, "warn")
+	ran, _ := stubSupervisorPrepareAfterBDRange(t)
+	cr := newCityRegistry()
+
+	var stdout, stderr bytes.Buffer
 	reconcileCities(context.Background(), reg, cr, supervisor.PublicationConfig{}, &stdout, &stderr)
-	if *calls != 2 {
-		t.Fatalf("replacing the pinned bd did not clear the park (calls=%d; stderr: %s)", *calls, stderr.String())
+	if !*ran {
+		t.Fatalf("the city did not get past the bd range check under %s=warn (stderr: %s)", bdVersionGuardEnv, stderr.String())
 	}
-	if rec = initFailureRecordFor(cr, key); rec == nil || !strings.Contains(rec.lastError, "bd v1.2.2 is not supported") {
-		t.Fatalf("after the replacement the refusal must name the new pinned bd: %+v", rec)
+	rec := bdRangeInitFailureRecord(cr, canonicalTestPath(cityPath))
+	if rec != nil && isBDOutOfRangeMessage(rec.lastError) {
+		t.Fatalf("refused for bd's version under %s=warn: %q", bdVersionGuardEnv, rec.lastError)
 	}
+	if !strings.Contains(stderr.String(), "gc supervisor: city 'lock-city': warning: bd v1.6.0 is not supported") {
+		t.Fatalf("the override was not warned about:\n%s", stderr.String())
+	}
+}
+
+// stubSupervisorPrepareAfterBDRange replaces the supervisor's init step with
+// the real bd range check followed by a stop, so a test observes whether the
+// check let the city through without running the rest of init.
+func stubSupervisorPrepareAfterBDRange(t *testing.T) (ran *bool, refused *error) {
+	t.Helper()
+	ran, refused = new(bool), new(error)
+	prev := supervisorPrepareCity
+	t.Cleanup(func() { supervisorPrepareCity = prev })
+	supervisorPrepareCity = func(cityPath, cityName string, _ *config.City, stderr io.Writer, _ func(string)) error {
+		if err := supervisorCheckBDRange(cityPath, cityName, stderr); err != nil {
+			*refused = err
+			return err
+		}
+		*ran = true
+		return fmt.Errorf("stop here: the test only observes the bd range check")
+	}
+	return ran, refused
 }

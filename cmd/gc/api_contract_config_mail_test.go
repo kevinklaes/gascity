@@ -16,7 +16,7 @@ func contractMailFamily(t *testing.T, h *contractHarness) {
 	box := h.createAgentSession(t, "contract mailbox").SessionName
 	h.mailbox = box
 	sent, err := c.SendMailWithResponse(ctx, city, &genclient.SendMailParams{XGCRequest: contractCSRF},
-		genclient.SendMailJSONRequestBody{To: box, From: ptr("api-contract"), Subject: "contract hello", Body: ptr("first")})
+		genclient.SendMailJSONRequestBody{To: box, From: ptr("human"), Subject: "contract hello", Body: ptr("first")})
 	expectStatus(t, "send mail", sent, err, http.StatusCreated)
 	msg := mustJSON(t, "send mail", sent.JSON201, sent)
 	if msg.Read || msg.Subject != "contract hello" {
@@ -135,6 +135,17 @@ func contractConfigFamily(t *testing.T, h *contractHarness) {
 	expectStatus(t, "list agent patches", alist, err, http.StatusOK)
 	if items := derefSlice(mustJSON(t, "list agent patches", alist.JSON200, alist).Items); len(items) != 1 || items[0].Name != contractAgent {
 		t.Fatalf("agent patches = %s, want the %s patch", contractBody(alist), contractAgent)
+	}
+	// The config summary and explain count the declared patch as well.
+	counted, err := c.GetV0CityByCityNameConfigWithResponse(ctx, city)
+	expectStatus(t, "config with agent patch", counted, err, http.StatusOK)
+	if p := mustJSON(t, "config with agent patch", counted.JSON200, counted).Patches; p == nil || p.AgentCount != 1 {
+		t.Fatalf("config patch counts = %+v, want 1 agent patch: %s", p, contractBody(counted))
+	}
+	explained, err := c.GetV0CityByCityNameConfigExplainWithResponse(ctx, city)
+	expectStatus(t, "explain with agent patch", explained, err, http.StatusOK)
+	if got := mustJSON(t, "explain with agent patch", explained.JSON200, explained).Patches.Agents; got != 1 {
+		t.Fatalf("explain agent patch count = %d, want 1: %s", got, contractBody(explained))
 	}
 	aget, err := c.GetV0CityByCityNamePatchesAgentByBaseWithResponse(ctx, city, contractAgent)
 	expectStatus(t, "get agent patch", aget, err, http.StatusOK)

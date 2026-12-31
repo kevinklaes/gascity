@@ -127,15 +127,15 @@ func demandRowServable(b beads.Bead) bool {
 			return false
 		}
 	}
-	// LABEL: case-insensitive. Here the query is NOT the last word: whatever
-	// `gc ready` returns, the hook re-applies the hold filter in Go with
-	// EqualFold (isHeldHookCandidate) before serving a candidate, so a
-	// "Hold:Mayor" bead is served by the reader and then stripped by the hook.
-	// The worker never sees it, so it is not capacity demand.
+	// LABEL: human is exact, case-sensitive, like the query's label filter;
+	// the hook does not apply a human post-filter. Dispatch holds are
+	// case-insensitive: the hook re-applies them with EqualFold
+	// (isHeldHookCandidate), so a "Hold:Mayor" bead is stripped even if the
+	// reader serves it. The worker never sees it, so it is not capacity demand.
 	for _, label := range b.Labels {
 		label = strings.TrimSpace(label)
 		for _, excluded := range rules.ExcludeLabels {
-			if strings.EqualFold(label, excluded) {
+			if label == excluded || (excluded != beadmeta.HumanLabel && strings.EqualFold(label, excluded)) {
 				return false
 			}
 		}
@@ -152,13 +152,13 @@ func demandRowServable(b beads.Bead) bool {
 //
 // The reason is the answer, not a bare "not ready", because the two consumers —
 // classifyDemandTrigger and the drain-ack open arm
-// (firstOpenClaimableAssignedWorkBeadInStoreByIdentifiers) — act differently on
-// each cause: a deferral is PROOF of non-claimability, while an unproven
-// blockedness reading is only a question, to be settled against live deps. Naming
-// the cause here keeps that distinction in one place. Reconstructing it by
-// elimination at a call site ("the only remaining reason is …") would be valid
-// only while this function has exactly these clauses, and would break silently
-// the moment a third exclusion is added.
+// (firstOpenClaimableAssignedWorkBeadForReachableStore) — act differently on
+// each cause: a deferral or a dispatch hold is PROOF of non-claimability, while
+// an unproven blockedness reading is only a question, to be settled against live
+// deps. Naming the cause here keeps that distinction in one place. Reconstructing
+// it by elimination at a call site ("the only remaining reason is …") would be
+// valid only while this function has exactly these clauses, and would break
+// silently the moment another exclusion is added.
 type demandRowClaimability string
 
 const (
@@ -167,10 +167,26 @@ const (
 	// projection that reads explicitly false, which is bd's own answer, computed
 	// through the ready-projection enrichment's `bd sql`/`bd blocked` door.
 	demandRowClaimable demandRowClaimability = "claimable"
-	// demandRowDeferred: defer_until, or bd's indefinite deferral, gates the row
+	// demandRowDeferred: a future defer_until, or bd's deferred status (dated or
+	// not, until the store wakes the row), gates the row
 	// (beads.IsDeferred). Both are FRESH bead-local fields — never stale — so this
 	// is proof that no worker could have claimed the row.
 	demandRowDeferred demandRowClaimability = "deferred"
+	// demandRowHeld: the row carries a canonical dispatch hold
+	// (beadmeta.HasDispatchHold). The hook never serves a held row to anyone
+	// (isHeldHookCandidate), so this is PROOF of non-claimability, read off a
+	// fresh bead-local field exactly like a deferral. A seat that drained past
+	// held assigned work drained correctly; reporting it as a strand is what
+	// accompanied the hold-label wake/drain loop.
+	demandRowHeld demandRowClaimability = "held"
+	// demandRowStatusBlocked: bd itself parked the row with status "blocked". A bd
+	// read folds that status to "open" and keeps the raw value in
+	// Bead.SourceStatus, which is how the row is told apart. The status is a
+	// fresh bead-local column, and the seat's ready query excludes a blocked
+	// status whatever the row's dependencies say, so this is PROOF of
+	// non-claimability like a deferral or a hold, never settled against
+	// dependencies.
+	demandRowStatusBlocked demandRowClaimability = "status_blocked"
 	// demandRowBlockednessUnproven: the bead alone cannot settle whether the row is
 	// blocked, so each consumer re-derives it from live dependencies
 	// (beadHasUnmetPlainBlocksDep). Two readings land here, and neither is proof:
@@ -189,8 +205,8 @@ const (
 )
 
 // classifyDemandRowClaimability answers the claimability question for one row.
-// Deferral is checked first: it is the cause that is proof, so a row that is both
-// deferred and flagged blocked classifies as deferred.
+// Deferral and a dispatch hold are checked first: they are the causes that are
+// proof, so a row that is also flagged blocked classifies by the proof.
 //
 // An ABSENT is_blocked projection is not evidence of unblockedness, and this
 // predicate does not read it as any. bd's `list --json` / `show --json` payloads
@@ -211,11 +227,23 @@ const (
 // single-bead predicate holds no deps, so it names what it does not know and
 // leaves the derivation to the consumer that can make it.
 //
-// Both callers pass a row already constrained to status=="open", so a raw
-// "blocked" status string never reaches here.
+// Both callers pass a row already constrained to status=="open" — the status
+// bd's read FOLDS every non-closed, non-in_progress status into — so bd's own
+// "blocked" status never arrives as b.Status. It survives only in
+// b.SourceStatus, which is what the status-blocked check reads. An empty
+// SourceStatus means the store reported no raw status (memstore, sqlite, exec,
+// or a row patched after a status change) and is not read as blocked.
 func classifyDemandRowClaimability(b beads.Bead, now time.Time) demandRowClaimability {
 	if beads.IsDeferred(b, now) {
 		return demandRowDeferred
+	}
+	if beadmeta.HasDispatchHold(b.Labels) {
+		return demandRowHeld
+	}
+	// Ahead of the is_blocked clause: the status is bead-local and fresh, so an
+	// explicit is_blocked=false (or an absent projection) cannot mask it.
+	if b.SourceStatus == "blocked" {
+		return demandRowStatusBlocked
 	}
 	if b.IsBlocked == nil || *b.IsBlocked {
 		return demandRowBlockednessUnproven

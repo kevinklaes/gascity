@@ -16,7 +16,8 @@ import (
 // (<template>-<beadID>), which no slot name derives, so the probe of a slot's
 // canonical name misses. On a miss the row takes the join GET /status makes,
 // statusRuntimeSessionName over the session snapshot. The snapshot is read at
-// most once per request, and only after a canonical probe has missed.
+// most once per request, only after a canonical probe has missed, and never
+// on a suspended city (citySessionSnapshot).
 //
 // The session bead only names the session. Liveness is always the runtime
 // probe of that name, so a crashed session whose bead still says active reads
@@ -28,13 +29,16 @@ type agentSessionResolver struct {
 	snapshot     *statusSessionSnapshot
 }
 
-// newAgentSessionResolver returns a resolver that reads the session snapshot
-// under ctx.
-func (s *Server) newAgentSessionResolver(ctx context.Context, cityName, sessTmpl string) *agentSessionResolver {
+// newAgentSessionResolver returns a resolver for cfg's agents that reads the
+// session snapshot under ctx.
+func (s *Server) newAgentSessionResolver(ctx context.Context, cfg *config.City, cityName string) *agentSessionResolver {
 	return &agentSessionResolver{
-		cityName:     cityName,
-		sessTmpl:     sessTmpl,
-		readSnapshot: func() statusSessionSnapshot { return s.statusSessionSnapshot(ctx) },
+		cityName: cityName,
+		sessTmpl: cfg.Workspace.SessionTemplate,
+		readSnapshot: func() statusSessionSnapshot {
+			snapshot, _, _ := s.citySessionSnapshot(ctx, cfg, s.state.Stores())
+			return snapshot
+		},
 	}
 }
 
@@ -52,7 +56,7 @@ func (r *agentSessionResolver) resolve(a config.Agent, qualifiedName string, liv
 		// this row's, however many of them the snapshot holds.
 		return canonical, false
 	}
-	name := statusRuntimeSessionName(r.cityName, r.sessTmpl, qualifiedName, a.QualifiedName(), r.sessions())
+	name := statusRuntimeSessionName(r.cityName, r.sessTmpl, qualifiedName, a.QualifiedName(), statusListsTemplateBeads(a), r.sessions())
 	if name == canonical {
 		return canonical, false
 	}

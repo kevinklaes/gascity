@@ -54,7 +54,8 @@ func (e *drainPendingClaimEnv) ops() hookClaimOps {
 			e.queries++
 			return `[{"id":"work-1","status":"open","metadata":{"gc.routed_to":"worker"}}]`, nil
 		},
-		DrainPending: e.probe.probe,
+		DrainPending:    e.probe.probe,
+		ReadWorkStarted: noStartedClaims,
 		Claim: func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
 			e.claimed = append(e.claimed, beadID)
 			return beads.Bead{ID: beadID, Status: "in_progress", Assignee: assignee}, true, nil
@@ -382,198 +383,52 @@ func TestHookClaimDrainPendingSkipsWhenNoSessionIDIsKeyed(t *testing.T) {
 	}
 }
 
-// executionAnswerMark records what the claim door asked the session row to
-// record as an answer to an execution-stalled drain, and answers with a fixed
-// verdict: wrote says the row carried a latch this call answers.
-type executionAnswerMark struct {
-	calls [][3]string
-	wrote bool
-	err   error
-}
-
-func (m *executionAnswerMark) mark(sessionID, instanceToken, beadID string) (bool, error) {
-	m.calls = append(m.calls, [3]string{sessionID, instanceToken, beadID})
-	return m.wrote, m.err
-}
-
-const executionAnswerTestInstanceToken = "incarnation-1"
-
-// heldClaimOps is a claim by a seat that already HOLDS work-1 in progress: the
-// shape of a worker that comes back from a long silent command and answers the
-// queued claim nudge. Every stamp seam is inert so the test observes only the
-// adoption and the answer.
-func (e *drainPendingClaimEnv) heldClaimOps(mark *executionAnswerMark) hookClaimOps {
+// F-D post-claim. The pre-claim fence read the row awake, and the controller
+// marked it draining before the claim CAS landed (its own post-mark re-read of
+// the seat's work ran before the CAS too). Re-reading the row after the CAS
+// must give the claim back and drain, before anything is stamped, so a claim
+// never stays on a session its drain is about to stop.
+func TestHookClaimReleasesAClaimThatLandedAfterTheDrainMark(t *testing.T) {
+	e := newDrainPendingClaimEnv()
+	verdicts := []bool{false, true}
+	var asked int
+	var released []hookClaimReleaseRecord
+	var releaseCalls []string
+	var stepStarted int
 	ops := e.ops()
-	ops.Runner = func(string, string) (string, error) {
-		e.queries++
-		return `[{"id":"work-1","status":"in_progress","assignee":"worker-1","metadata":{"gc.routed_to":"worker"}}]`, nil
+	ops.DrainPending = func(_ string) (bool, error) {
+		v := verdicts[min(asked, len(verdicts)-1)]
+		asked++
+		return v, nil
 	}
-	ops.ReadWorkMeta = func(_ context.Context, _ string, _ []string, beadID, _ string) (beads.Bead, error) {
-		return beads.Bead{ID: beadID, Status: "in_progress", Assignee: "worker-1"}, nil
+	ops.Release = func(_ context.Context, _ string, _ []string, beadID, _ string) (bool, error) {
+		releaseCalls = append(releaseCalls, beadID)
+		return true, nil
 	}
-	ops.StampWorkMeta = func(context.Context, string, []string, string, string, map[string]string) error {
-		return nil
-	}
-	ops.StampSessionClaim = func(string, string) error { return nil }
-	ops.PublishRunMap = func(string, string, ...string) error { return nil }
-	ops.EmitExecutionStepStarted = func(beads.Bead, string, []string, string) {}
-	ops.MarkExecutionResumed = mark.mark
-	return ops
-}
+	ops.EmitClaimReleased = func(r hookClaimReleaseRecord) { released = append(released, r) }
+	ops.EmitExecutionStepStarted = func(beads.Bead, string, []string, string) { stepStarted++ }
 
-// heldClaimOpts is the claim a pool worker's own incarnation makes: with
-// --drain-ack, as every worker claim command passes it.
-func (e *drainPendingClaimEnv) heldClaimOpts() hookClaimOptions {
-	opts := e.opts(true)
-	opts.IdentityCandidates = []string{"worker-1"}
-	opts.Env = append(opts.Env, "GC_INSTANCE_TOKEN="+executionAnswerTestInstanceToken)
-	return opts
-}
-
-// TestHookClaimAdoptionAfterExecutionStallRecordsTheAnswer: the execution
-// backstop gave up on a seat whose pane was quiet and requested its drain, but
-// the row is not stop-pending yet. The seat answers the claim nudge for the
-// bead it holds. It gets its assignment back, the drain is NOT acknowledged
-// (the seat is alive and working), and the answer is recorded for the
-// controller to cancel the drain.
-func TestHookClaimAdoptionAfterExecutionStallRecordsTheAnswer(t *testing.T) {
-	e := newDrainPendingClaimEnv()
-	mark := &executionAnswerMark{wrote: true}
-
-	code := doHookClaim("query", "/rig", e.heldClaimOpts(), e.heldClaimOps(mark), &e.stdout, &e.stderr)
-
-	if code != 0 {
-		t.Fatalf("code = %d, want 0; stderr=%s", code, e.stderr.String())
-	}
-	result := e.result(t)
-	if result.Action != "work" || result.Reason != "existing_assignment" || result.BeadID != "work-1" {
-		t.Fatalf("result = %+v, want action=work reason=existing_assignment for work-1", result)
-	}
-	if result.DrainAcknowledged || e.drainAcked {
-		t.Errorf("drain acknowledged (result=%v, op=%v); an answering seat must keep its session", result.DrainAcknowledged, e.drainAcked)
-	}
-	if len(e.claimed) != 0 {
-		t.Errorf("claim mutations = %v, want none: adoption mints nothing", e.claimed)
-	}
-	want := [3]string{drainPendingTestSessionID, executionAnswerTestInstanceToken, "work-1"}
-	if len(mark.calls) != 1 || mark.calls[0] != want {
-		t.Fatalf("answer marks = %v, want exactly %v", mark.calls, want)
-	}
-	if !strings.Contains(e.stderr.String(), "answered the execution-stalled drain for work-1") {
-		t.Errorf("stderr = %q, want the answer named", e.stderr.String())
-	}
-}
-
-// TestHookClaimAdoptionWithoutALatchWritesNothing: an ordinary adoption, with
-// no escalation to answer, consults the row once, writes nothing and says
-// nothing about a drain.
-func TestHookClaimAdoptionWithoutALatchWritesNothing(t *testing.T) {
-	e := newDrainPendingClaimEnv()
-	mark := &executionAnswerMark{wrote: false}
-
-	code := doHookClaim("query", "/rig", e.heldClaimOpts(), e.heldClaimOps(mark), &e.stdout, &e.stderr)
-
-	if code != 0 {
-		t.Fatalf("code = %d, want 0; stderr=%s", code, e.stderr.String())
-	}
-	if result := e.result(t); result.Action != "work" || result.Reason != "existing_assignment" {
-		t.Fatalf("result = %+v, want the adoption receipt", result)
-	}
-	if len(mark.calls) != 1 {
-		t.Fatalf("answer marks = %v, want the row consulted exactly once", mark.calls)
-	}
-	if strings.Contains(e.stderr.String(), "execution-stalled") {
-		t.Errorf("stderr = %q, want no execution-stalled line for an ordinary adoption", e.stderr.String())
-	}
-	if e.drainAcked {
-		t.Error("drain acknowledged on an ordinary adoption")
-	}
-}
-
-// TestHookClaimAdoptionSurvivesAFailedExecutionAnswer: recording the answer is
-// best-effort. A row that cannot be read or written costs the seat nothing but
-// a named fault; it still gets the work it holds.
-func TestHookClaimAdoptionSurvivesAFailedExecutionAnswer(t *testing.T) {
-	e := newDrainPendingClaimEnv()
-	mark := &executionAnswerMark{err: errors.New("session store unavailable")}
-
-	code := doHookClaim("query", "/rig", e.heldClaimOpts(), e.heldClaimOps(mark), &e.stdout, &e.stderr)
-
-	if code != 0 {
-		t.Fatalf("code = %d, want 0; stderr=%s", code, e.stderr.String())
-	}
-	if result := e.result(t); result.Action != "work" || result.Reason != "existing_assignment" {
-		t.Fatalf("result = %+v, want the adoption receipt despite the failed answer", result)
-	}
-	if !strings.Contains(e.stderr.String(), "recording execution-stalled answer for "+drainPendingTestSessionID+" failed") ||
-		!strings.Contains(e.stderr.String(), "session store unavailable") {
-		t.Errorf("stderr = %q, want the fault named", e.stderr.String())
-	}
-	if e.drainAcked {
-		t.Error("drain acknowledged after a failed answer")
-	}
-}
-
-// TestHookClaimNewClaimNeverRecordsAnExecutionAnswer: only adopting the bead
-// the seat already holds can answer an execution-stalled drain. Claiming NEW
-// work says nothing about the claim the backstop escalated.
-func TestHookClaimNewClaimNeverRecordsAnExecutionAnswer(t *testing.T) {
-	e := newDrainPendingClaimEnv()
-	mark := &executionAnswerMark{wrote: true}
-	ops := e.ops()
-	ops.StampWorkMeta = func(context.Context, string, []string, string, string, map[string]string) error {
-		return nil
-	}
-	ops.StampSessionClaim = func(string, string) error { return nil }
-	ops.PublishRunMap = func(string, string, ...string) error { return nil }
-	ops.ReadWorkMeta = func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, error) {
-		return beads.Bead{ID: beadID, Status: "in_progress", Assignee: assignee}, nil
-	}
-	ops.EmitExecutionStepStarted = func(beads.Bead, string, []string, string) {}
-	ops.MarkExecutionResumed = mark.mark
-
-	code := doHookClaim("query", "/rig", e.heldClaimOpts(), ops, &e.stdout, &e.stderr)
-
-	if code != 0 {
-		t.Fatalf("code = %d, want 0; stderr=%s", code, e.stderr.String())
-	}
-	if got := strings.Join(e.claimed, ","); got != "work-1" {
-		t.Fatalf("claim mutations = %q, want work-1", got)
-	}
-	if result := e.result(t); result.Action != "work" || result.Reason == "existing_assignment" {
-		t.Fatalf("result = %+v, want a freshly claimed work result", result)
-	}
-	if len(mark.calls) != 0 {
-		t.Fatalf("answer marks = %v, want none for a new claim", mark.calls)
-	}
-}
-
-// TestHookClaimRefusesAnExecutionStalledDrainingRow: once the row says
-// `draining` the controller has committed to the stop and is already killing
-// the runtime, so no answer can rescue it, whatever requested the drain. The
-// fence refuses exactly as it does for every other drain reason: no query, no
-// adoption, the drain acknowledged, and no answer recorded.
-func TestHookClaimRefusesAnExecutionStalledDrainingRow(t *testing.T) {
-	e := newDrainPendingClaimEnv()
-	e.probe.pending = true
-	mark := &executionAnswerMark{wrote: true}
-
-	code := doHookClaim("query", "/rig", e.heldClaimOpts(), e.heldClaimOps(mark), &e.stdout, &e.stderr)
+	code := doHookClaim("query", "/rig", e.opts(true), ops, &e.stdout, &e.stderr)
 
 	if code != 0 {
 		t.Fatalf("code = %d, want 0 (drain acknowledged); stderr=%s", code, e.stderr.String())
 	}
-	if e.queries != 0 {
-		t.Errorf("work query ran %d times; adoption must not outrun the drain fence", e.queries)
+	if len(e.claimed) != 1 {
+		t.Fatalf("claim mutations = %v, want the one CAS that raced the mark", e.claimed)
 	}
-	result := e.result(t)
-	if result.Action != "drain" || result.Reason != hookClaimReasonDrainPending {
-		t.Fatalf("result = %+v, want the drain refusal, not an adopted assignment", result)
+	if strings.Join(releaseCalls, ",") != "work-1" {
+		t.Errorf("released = %v, want the claim given back", releaseCalls)
 	}
-	if !e.drainAcked || !result.DrainAcknowledged {
-		t.Errorf("drain acknowledged = (op=%v, result=%v), want both: the refusal consumes --drain-ack", e.drainAcked, result.DrainAcknowledged)
+	if len(released) != 1 || released[0].Reason != hookClaimReleaseReasonDraining {
+		t.Errorf("claim_released records = %+v, want one with reason %s", released, hookClaimReleaseReasonDraining)
 	}
-	if len(mark.calls) != 0 {
-		t.Fatalf("answer marks = %v, want none from a draining row", mark.calls)
+	if stepStarted != 0 {
+		t.Errorf("execution.step_started emitted %d times for a claim given back before its stamp", stepStarted)
+	}
+	if !e.drainAcked {
+		t.Error("drain not acknowledged after the post-claim refusal")
+	}
+	if result := e.result(t); result.Action != "drain" || result.Reason != hookClaimReasonDrainPending {
+		t.Errorf("result = %+v, want action=drain reason=%s", result, hookClaimReasonDrainPending)
 	}
 }

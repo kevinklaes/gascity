@@ -30,9 +30,12 @@ import (
 	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/hooks"
 	"github.com/gastownhall/gascity/internal/logutil"
+	"github.com/gastownhall/gascity/internal/pidutil"
+	"github.com/gastownhall/gascity/internal/platform/filelock"
+	"github.com/gastownhall/gascity/internal/platform/localsocket"
+	"github.com/gastownhall/gascity/internal/reconcilekey"
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/sdnotify"
-	sessionpkg "github.com/gastownhall/gascity/internal/session"
 	"github.com/gastownhall/gascity/internal/supervisor"
 	"github.com/gastownhall/gascity/internal/telemetry"
 	"github.com/gastownhall/gascity/internal/transcriptmeta"
@@ -98,16 +101,23 @@ func newSupervisorStopCmd(stdout, stderr io.Writer) *cobra.Command {
 
 By default, returns as soon as the supervisor acknowledges the stop
 request — shutdown continues asynchronously. Pass --wait to block
-until the supervisor socket is no longer answering, which is what
-most callers that need deterministic cleanup want (e.g., integration
-tests that then expect to remove temp directories without racing
-against lingering supervisor / controller subprocesses).
+until the supervisor process has exited and released its
+single-instance lock, which is what most callers that need
+deterministic cleanup want (e.g., integration tests that then expect
+to remove temp directories without racing against lingering
+supervisor / controller subprocesses, or a 'gc supervisor start'
+right after the stop). --wait waits for the control socket to stop
+answering and then for the process to exit, within --wait-timeout,
+except that the process always gets at least 10s after its socket
+closes to finish shutting down. A supervisor process this host
+cannot see (one in another PID namespace) is waited for only until
+its socket stops answering.
 
 Stopping the supervisor also stops the platform service that manages
 it, and stop exits non-zero when that fails; with --wait, gc further
 verifies on macOS that the launchd job is really gone before
-returning, sharing the same --wait-timeout deadline as the socket
-wait, and fails when it cannot confirm that. An operator stop also
+returning, sharing the same --wait-timeout deadline, and fails when
+it cannot confirm that. An operator stop also
 disables the launchd job, so it will not come back at the next login
 until 'gc supervisor install' — or 'gc start', which routes through
 install — re-enables it.
@@ -126,8 +136,8 @@ not manage it), and stop with nothing running still exits 1.`,
 			return nil
 		},
 	}
-	cmd.Flags().BoolVar(&wait, "wait", false, "Wait for the supervisor to finish stopping all managed cities and release its socket before returning")
-	cmd.Flags().DurationVar(&waitTimeout, "wait-timeout", 30*time.Second, "Maximum time to wait when --wait is set (in delegated mode, bounds the synchronous systemctl stop regardless of --wait)")
+	cmd.Flags().BoolVar(&wait, "wait", false, "Wait for the supervisor to finish stopping all managed cities and for its process to exit before returning")
+	cmd.Flags().DurationVar(&waitTimeout, "wait-timeout", 30*time.Second, "Maximum time to wait when --wait is set, except that the supervisor process gets at least 10s to exit after its socket closes (in delegated mode, bounds the synchronous systemctl stop regardless of --wait)")
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "emit JSONL summary")
 	return cmd
 }
@@ -235,12 +245,19 @@ func acquireSupervisorLock() (*os.File, error) {
 	if err != nil {
 		return nil, fmt.Errorf("opening supervisor lock: %w", err)
 	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	if _, err := filelock.Acquire(f, filelock.Options{Mode: filelock.Exclusive, NonBlocking: true, Label: path}); err != nil {
 		f.Close() //nolint:errcheck
-		return nil, fmt.Errorf("supervisor already running")
+		if errors.Is(err, filelock.ErrBusy) {
+			return nil, errSupervisorLockHeld
+		}
+		return nil, fmt.Errorf("locking supervisor lock: %w", err)
 	}
 	return f, nil
 }
+
+// errSupervisorLockHeld is acquireSupervisorLock's error when another
+// supervisor instance holds the single-instance lock.
+var errSupervisorLockHeld = errors.New("supervisor already running")
 
 func guardSupervisorSocketDir(dir string) {
 	if !isTestBinary() {
@@ -256,19 +273,17 @@ func guardSupervisorSocketDir(dir string) {
 	}
 }
 
-// supervisorSocketPathLimit caps the canonical socket path length below the
-// platform sockaddr_un limit (108 bytes on Linux, 104 on macOS). Matches the
-// controllerSocketPathLimit pattern in controller.go.
-const supervisorSocketPathLimit = 100
-
+// supervisorSocketPathForDir resolves the supervisor control endpoint inside
+// dir, falling back to a deterministic short path when the canonical one would
+// exceed the platform's endpoint length limit.
 func supervisorSocketPathForDir(dir string) string {
 	guardSupervisorSocketDir(dir)
 	canonical := filepath.Join(dir, "supervisor.sock")
-	if len(canonical) <= supervisorSocketPathLimit {
+	if len(canonical) <= localsocket.PathLimit {
 		return canonical
 	}
 	sum := sha256.Sum256([]byte(dir))
-	return filepath.Join("/tmp", "gascity-supervisor", fmt.Sprintf("%x.sock", sum[:16]))
+	return filepath.Join(localsocket.FallbackDir("gascity-supervisor"), fmt.Sprintf("%x.sock", sum[:16]))
 }
 
 func supervisorSocketPathCandidates() []string {
@@ -289,11 +304,14 @@ func supervisorSocketPath() string {
 	return supervisorSocketPathCandidates()[0]
 }
 
-// startSupervisorSocket creates a Unix domain socket at the given path
-// and handles ping/stop commands. Unlike startControllerSocket (which
-// constructs its own path), this binds to the exact path provided.
+// startSupervisorSocket creates the supervisor control endpoint at the given
+// path and handles ping/stop/reload commands. Unlike startControllerSocket
+// (which constructs its own path), this binds to the exact path provided.
 type reconcileRequest struct {
 	done chan struct{}
+	// writeAuthKeys, set only by the reload-report socket verb, receives the
+	// reload's write-auth key outcome (see reportWriteAuthKeys).
+	writeAuthKeys chan writeAuthKeyReload
 }
 
 type supervisorShutdownMode int32
@@ -642,8 +660,10 @@ func (s *shutdownState) finish(err error) {
 }
 
 func startSupervisorSocket(sockPath string, requestShutdown func(supervisorShutdownMode, shutdownTrigger) bool, reconcileCh chan reconcileRequest, shut *shutdownState) (net.Listener, error) {
-	os.Remove(sockPath) //nolint:errcheck // remove stale socket from previous crash
-	lis, err := net.Listen("unix", sockPath)
+	// The supervisor runtime directory is state gc creates and owns, so the
+	// endpoint asks for owner-only protection: a 0600 socket on Unix, an
+	// owner-only DACL on the directory it is bound in on Windows.
+	lis, err := localsocket.Listen(sockPath, localsocket.Options{DirMode: 0o700, SocketMode: 0o600})
 	if err != nil {
 		return nil, fmt.Errorf("listening on supervisor socket: %w", err)
 	}
@@ -667,7 +687,10 @@ func startSupervisorSocket(sockPath string, requestShutdown func(supervisorShutd
 
 // handleSupervisorConn reads from a connection and dispatches commands.
 // Supported: "stop" (shutdown), "ping" (liveness check, returns PID),
-// "reload" (trigger immediate reconciliation of all cities).
+// "reload" (trigger immediate reconciliation of all cities), and
+// "reload-report" (the same reload, answered with a JSON report that includes
+// the write-auth key outcome; see supervisorReloadReportCommand), plus any
+// platform-specific command handled by handlePlatformSupervisorConnCommand.
 //
 // For "stop", the handler first sends "ok\n" (backward compatible ACK),
 // then — if the client keeps the connection open — blocks until shutdown
@@ -684,32 +707,10 @@ func handleSupervisorConn(conn net.Conn, requestShutdown func(supervisorShutdown
 			if addr := conn.RemoteAddr(); addr != nil {
 				peer = addr.String()
 			}
-			_ = requestShutdown(supervisorShutdownDestructive, shutdownTrigger{
+			handleSupervisorShutdownConn(conn, requestShutdown, shut, supervisorShutdownDestructive, shutdownTrigger{
 				Source:     "socket_stop",
 				ClientAddr: peer,
 			})
-			if _, err := conn.Write([]byte("ok\n")); err != nil {
-				return
-			}
-			if shut == nil {
-				return
-			}
-			// Wait for shutdown to complete (or client to disconnect)
-			// so we can report the final result.
-			conn.SetWriteDeadline(time.Now().Add(5 * time.Minute)) //nolint:errcheck
-			select {
-			case <-shut.done:
-			case <-time.After(5 * time.Minute):
-				return
-			}
-			res := shut.err.Load()
-			if res == nil || res.err == nil {
-				conn.Write([]byte("done:ok\n")) //nolint:errcheck
-			} else {
-				// Collapse newlines in the error so the protocol stays line-oriented.
-				msg := strings.ReplaceAll(res.err.Error(), "\n", "; ")
-				fmt.Fprintf(conn, "done:err:%s\n", msg) //nolint:errcheck
-			}
 			// One command per connection — return explicitly instead of
 			// falling through to scanner.Scan() again. The read deadline
 			// would close us anyway, but this makes the contract explicit.
@@ -730,8 +731,40 @@ func handleSupervisorConn(conn net.Conn, requestShutdown func(supervisorShutdown
 			case <-time.After(supervisorReloadWaitTimeout):
 				conn.Write([]byte("timeout\n")) //nolint:errcheck
 			}
+		case supervisorReloadReportCommand:
+			handleSupervisorReloadReport(conn, reconcileCh)
+		default:
+			if handlePlatformSupervisorConnCommand(scanner.Text(), conn, requestShutdown, shut) {
+				return
+			}
 		}
 	}
+}
+
+func handleSupervisorShutdownConn(conn net.Conn, requestShutdown func(supervisorShutdownMode, shutdownTrigger) bool, shut *shutdownState, mode supervisorShutdownMode, trigger shutdownTrigger) {
+	_ = requestShutdown(mode, trigger)
+	if _, err := conn.Write([]byte("ok\n")); err != nil {
+		return
+	}
+	if shut == nil {
+		return
+	}
+	// Wait for shutdown to complete (or client to disconnect) so we can report
+	// the final result.
+	conn.SetWriteDeadline(time.Now().Add(5 * time.Minute)) //nolint:errcheck
+	select {
+	case <-shut.done:
+	case <-time.After(5 * time.Minute):
+		return
+	}
+	res := shut.err.Load()
+	if res == nil || res.err == nil {
+		conn.Write([]byte("done:ok\n")) //nolint:errcheck
+		return
+	}
+	// Collapse newlines in the error so the protocol stays line-oriented.
+	msg := strings.ReplaceAll(res.err.Error(), "\n", "; ")
+	fmt.Fprintf(conn, "done:err:%s\n", msg) //nolint:errcheck
 }
 
 // supervisorAlive checks whether the supervisor is running by pinging
@@ -767,7 +800,7 @@ func supervisorAliveAtPathUntil(sockPath string, deadline time.Time) int {
 	if dialTimeout > remaining {
 		dialTimeout = remaining
 	}
-	conn, err := net.DialTimeout("unix", sockPath, dialTimeout)
+	conn, err := localsocket.Dial(sockPath, dialTimeout)
 	if err != nil {
 		return 0
 	}
@@ -840,22 +873,31 @@ func stopSupervisorViaSocket(stdout, stderr io.Writer, wait bool, waitTimeout ti
 }
 
 func stopSupervisorViaSocketJSON(stdout, stderr io.Writer, wait bool, waitTimeout time.Duration, jsonOut bool) int {
-	sockPath, _ := runningSupervisorSocket()
+	sockPath, pid := runningSupervisorSocket()
 	if sockPath == "" {
 		fmt.Fprintln(stderr, "gc supervisor stop: supervisor is not running") //nolint:errcheck
 		return 1
 	}
-	conn, err := net.DialTimeout("unix", sockPath, 2*time.Second)
+	// Identify the process now, while it is alive, so --wait can tell when
+	// that process — not a recycled PID — has exited.
+	var processAlive func() bool
+	if wait {
+		processAlive = supervisorProcessWatch(pid)
+	}
+	conn, err := localsocket.Dial(sockPath, 2*time.Second)
 	if err != nil {
 		fmt.Fprintln(stderr, "gc supervisor stop: supervisor is not running") //nolint:errcheck
 		return 1
 	}
-	defer conn.Close()                                     //nolint:errcheck
-	conn.Write([]byte("stop\n"))                           //nolint:errcheck
-	conn.SetReadDeadline(time.Now().Add(10 * time.Second)) //nolint:errcheck
-	reader := bufio.NewReader(conn)
-	ackLine, err := reader.ReadString('\n')
-	if err != nil || strings.TrimSpace(ackLine) != "ok" {
+	defer conn.Close() //nolint:errcheck
+	return stopSupervisorConnForProcessJSON(conn, sockPath, pid, processAlive, stdout, stderr, wait, waitTimeout, jsonOut)
+}
+
+// stopSupervisorConnForProcessJSON drives the stop protocol over conn; with
+// wait set it also waits for the process processAlive watches to exit.
+func stopSupervisorConnForProcessJSON(conn net.Conn, sockPath string, pid int, processAlive func() bool, stdout, stderr io.Writer, wait bool, waitTimeout time.Duration, jsonOut bool) int {
+	reader, err := requestSupervisorSocketCommand(conn, "stop")
+	if err != nil {
 		fmt.Fprintln(stderr, "gc supervisor stop: no acknowledgment from supervisor") //nolint:errcheck
 		return 1
 	}
@@ -894,19 +936,7 @@ func stopSupervisorViaSocketJSON(stdout, stderr io.Writer, wait bool, waitTimeou
 				fmt.Fprintf(stderr, "gc supervisor stop: %v\n", err) //nolint:errcheck
 				return 1
 			}
-			if serviceErr != nil {
-				fmt.Fprintf(stderr, "gc supervisor stop: platform service did not stop durably: %v\n", serviceErr) //nolint:errcheck
-				return 1
-			}
-			if err := verifySupervisorServiceStoppedHook(deadline); err != nil {
-				fmt.Fprintf(stderr, "gc supervisor stop: platform service did not stop durably: %v\n", err) //nolint:errcheck
-				return 1
-			}
-			if jsonOut {
-				return writeSupervisorStopSuccess(stdout, stderr, wait)
-			}
-			fmt.Fprintln(stdout, "Supervisor stopped.") //nolint:errcheck
-			return 0
+			return finishSupervisorStopWait(stdout, stderr, pid, processAlive, deadline, serviceErr, jsonOut)
 		case strings.HasPrefix(line, "done:err:"):
 			fmt.Fprintf(stderr, "gc supervisor stop: %s\n", strings.TrimPrefix(line, "done:err:")) //nolint:errcheck
 			return 1
@@ -932,19 +962,124 @@ func stopSupervisorViaSocketJSON(stdout, stderr io.Writer, wait bool, waitTimeou
 		fmt.Fprintf(stderr, "gc supervisor stop: %v\n", err) //nolint:errcheck
 		return 1
 	}
+	return finishSupervisorStopWait(stdout, stderr, pid, processAlive, deadline, serviceErr, jsonOut)
+}
+
+// supervisorStopProcessExitGrace is the least time stop --wait gives the
+// supervisor process to exit once its control socket is gone, however little
+// of the --wait-timeout deadline is left. The process outlives its socket:
+// after done:ok it keeps the socket for 0.5s, then drains HTTP streams for up
+// to 5s and stops pprof for up to 2s before it exits and frees its
+// single-instance lock. The stop command's help text, and
+// docs/reference/cli.md generated from it, state this grace as 10s. A
+// variable so tests can shorten it.
+var supervisorStopProcessExitGrace = 10 * time.Second
+
+// finishSupervisorStopWait completes stop --wait once the supervisor's control
+// socket is gone: it waits for the supervisor process to exit, confirms the
+// platform service stopped, and reports the stop. stopSupervisorViaSocketJSON
+// calls it only when wait is set, so its JSON result always has "wait": true.
+func finishSupervisorStopWait(stdout, stderr io.Writer, pid int, processAlive func() bool, deadline time.Time, serviceErr error, jsonOut bool) int {
+	processDeadline := deadline
+	if graceEnd := time.Now().Add(supervisorStopProcessExitGrace); graceEnd.After(processDeadline) {
+		processDeadline = graceEnd
+	}
+	if err := waitForSupervisorProcessExitUntil(pid, processAlive, processDeadline); err != nil {
+		fmt.Fprintf(stderr, "gc supervisor stop: %v\n", err) //nolint:errcheck
+		return 1
+	}
 	if serviceErr != nil {
 		fmt.Fprintf(stderr, "gc supervisor stop: platform service did not stop durably: %v\n", serviceErr) //nolint:errcheck
 		return 1
 	}
+	// The launchd check keeps the --wait-timeout deadline, as the stop help
+	// says; once the grace has run past it, the check gets one probe
+	// (ga-zfb3bd).
 	if err := verifySupervisorServiceStoppedHook(deadline); err != nil {
 		fmt.Fprintf(stderr, "gc supervisor stop: platform service did not stop durably: %v\n", err) //nolint:errcheck
 		return 1
 	}
 	if jsonOut {
-		return writeSupervisorStopSuccess(stdout, stderr, wait)
+		return writeSupervisorStopSuccess(stdout, stderr, true)
 	}
 	fmt.Fprintln(stdout, "Supervisor stopped.") //nolint:errcheck
 	return 0
+}
+
+var (
+	supervisorSocketAckTimeout        = 10 * time.Second
+	errSupervisorSocketNoAckBeforeEOF = errors.New("supervisor closed the socket without acknowledging")
+)
+
+func requestSupervisorSocketCommand(conn net.Conn, command string) (*bufio.Reader, error) {
+	if _, err := io.WriteString(conn, command+"\n"); err != nil {
+		return nil, err
+	}
+	conn.SetReadDeadline(time.Now().Add(supervisorSocketAckTimeout)) //nolint:errcheck
+	reader := bufio.NewReader(conn)
+	ackLine, err := reader.ReadString('\n')
+	if err != nil {
+		if errors.Is(err, io.EOF) && ackLine == "" {
+			return nil, errSupervisorSocketNoAckBeforeEOF
+		}
+		if ackLine != "" {
+			return nil, fmt.Errorf("reading acknowledgment %q: %w", strings.TrimSpace(ackLine), err)
+		}
+		return nil, err
+	}
+	if strings.TrimSpace(ackLine) != "ok" {
+		return nil, fmt.Errorf("unexpected acknowledgment %q", strings.TrimSpace(ackLine))
+	}
+	return reader, nil
+}
+
+// supervisorProcessWatch identifies the supervisor process pid while it is
+// alive and returns a probe that reports whether that same process is still
+// running. It returns nil — nothing to wait for — when pid is not a running
+// `gc supervisor run` process this host can see (a supervisor in another PID
+// namespace answering on a shared socket, a PID already gone). A variable so
+// tests can model a supervisor's exit.
+var supervisorProcessWatch = func(pid int) func() bool {
+	if pid <= 0 {
+		return nil
+	}
+	matched, err := pidutil.AliveWithCmdline(pid, func(argv []string) bool {
+		return pidutil.ArgvContainsSequence(argv, "supervisor", "run")
+	})
+	if err != nil || !matched {
+		return nil
+	}
+	startTime, err := pidutil.StartTime(pid)
+	if err != nil {
+		return nil
+	}
+	return func() bool { return pidutil.AliveWithStartTime(pid, startTime) }
+}
+
+// waitForSupervisorProcessExitUntil waits for the supervisor process to exit.
+// Its control socket closes before it has finished shutting down — the HTTP
+// server still drains open streams, and the single-instance lock is released
+// only when the process exits — so a stop that returned on the socket alone
+// let the next `gc supervisor start` find the lock held. alive is
+// supervisorProcessWatch's probe; nil means there is nothing to wait for.
+func waitForSupervisorProcessExitUntil(pid int, alive func() bool, deadline time.Time) error {
+	if alive == nil {
+		return nil
+	}
+	start := time.Now()
+	for alive() {
+		if !time.Now().Before(deadline) {
+			return fmt.Errorf("timed out after %s waiting for supervisor PID %d to exit", time.Since(start).Round(time.Millisecond), pid)
+		}
+		sleep := 50 * time.Millisecond
+		if remaining := time.Until(deadline); remaining < sleep {
+			sleep = remaining
+		}
+		if sleep > 0 {
+			time.Sleep(sleep)
+		}
+	}
+	return nil
 }
 
 func writeSupervisorStopSuccess(stdout, stderr io.Writer, wait bool) int {
@@ -1011,20 +1146,20 @@ func supervisorStatusWithOptions(stdout, stderr io.Writer, asJSON bool) int {
 			running, pidSource = true, "api"
 		}
 	}
-	// Unit ownership only makes sense when we have a real live PID to compare
-	// against the unit's MainPID (ga-9pjtoy) -- the service_manager/api
-	// fallback paths above confirm liveness without ever learning a PID.
+	// Unit ownership only makes sense when we have a real live PID to match
+	// against the unit's MainPID and its descendants (ga-9pjtoy) -- the
+	// service_manager/api fallback paths above confirm liveness without ever
+	// learning a PID.
 	var ownership supervisorUnitOwnershipStatus
 	if pid > 0 {
 		ownership = supervisorDetermineUnitOwnership(pid)
 	}
-	var outages []cityStoreOutage
-	if running {
-		var err error
-		if outages, err = supervisorStoreOutages(); err != nil {
-			warnStoresNotChecked(stderr, "gc supervisor status", err)
-		}
-	}
+	// A live process is not proof of supervision: on macOS the stop path
+	// leaves a persistent launchd override behind, so the supervisor can
+	// answer every liveness probe while nothing restarts it after logout.
+	// pid is the socket answer start's already-running check reads, so it
+	// decides whether the remedy has to stop the supervisor first.
+	supervisionWarning := supervisorLaunchdSupervisionWarning(pid > 0)
 	if asJSON {
 		payload := map[string]any{
 			"schema_version": "1",
@@ -1050,19 +1185,22 @@ func supervisorStatusWithOptions(stdout, stderr io.Writer, asJSON bool) int {
 				payload["supervisor_unit"] = ownership.Unit
 			}
 		}
-		if len(outages) > 0 {
-			payload["store_outages"] = outages
+		// api_url is the supervisor API base URL from supervisor.toml — the
+		// endpoint the CLI itself dials (supervisorAPIBaseURL) — reported
+		// whether or not the supervisor is running. It is absent, with a
+		// warning on stderr, when supervisor.toml cannot be read.
+		if apiURL, err := supervisorAPIBaseURL(); err != nil {
+			fmt.Fprintf(stderr, "gc supervisor status: warning: resolving API URL: %v\n", err) //nolint:errcheck
+		} else {
+			payload["api_url"] = apiURL
 		}
+		addSupervisorSupervisionJSON(payload, supervisionWarning)
 		if err := writeCLIJSONLine(stdout, payload); err != nil {
 			return 1
 		}
 		return 0
 	}
-	defer func() {
-		for _, outage := range outages {
-			fmt.Fprintln(stdout, storeOutageLine(outage.City+"/", outage.StoreOutage)) //nolint:errcheck // best-effort stdout
-		}
-	}()
+	printSupervisorSupervisionWarning(stderr, supervisionWarning)
 	switch {
 	case pid > 0:
 		fmt.Fprintf(stdout, "Supervisor is running (PID %d)\n", pid) //nolint:errcheck
@@ -1070,9 +1208,12 @@ func supervisorStatusWithOptions(stdout, stderr io.Writer, asJSON bool) int {
 		case "owned":
 			fmt.Fprintf(stdout, "Owned by systemd unit %s\n", ownership.Unit) //nolint:errcheck
 		case "outside_unit":
-			if ownership.UnitActive {
+			switch {
+			case ownership.ProbeErr != nil:
+				fmt.Fprintf(stdout, "Warning: could not verify that systemd unit %s owns the supervisor: %v\n", ownership.Unit, ownership.ProbeErr) //nolint:errcheck
+			case ownership.UnitActive:
 				fmt.Fprintf(stdout, "Warning: running outside systemd unit %s (unit is active but tracking a different process)\n", ownership.Unit) //nolint:errcheck
-			} else {
+			default:
 				fmt.Fprintf(stdout, "Warning: running outside systemd unit %s (unit is installed but inactive)\n", ownership.Unit) //nolint:errcheck
 			}
 		}
@@ -1086,6 +1227,28 @@ func supervisorStatusWithOptions(stdout, stderr io.Writer, asJSON bool) int {
 	}
 }
 
+// addSupervisorSupervisionJSON adds a launchd supervision problem to the
+// status payload. The keys are present only when status found one, so
+// supervised is never true: its absence means launchd is supervising, the
+// host is not macOS, the agent is not installed or its plist cannot be read,
+// or launchd could not answer.
+func addSupervisorSupervisionJSON(payload map[string]any, warning string) {
+	if warning == "" {
+		return
+	}
+	payload["supervised"] = false
+	payload["supervision_warning"] = warning
+}
+
+// printSupervisorSupervisionWarning reports a launchd supervision problem on
+// stderr, leaving the liveness report on stdout and the exit code unchanged.
+func printSupervisorSupervisionWarning(stderr io.Writer, warning string) {
+	if warning == "" {
+		return
+	}
+	fmt.Fprintf(stderr, "gc supervisor status: warning: %s\n", warning) //nolint:errcheck
+}
+
 func newSupervisorReloadCmd(stdout, stderr io.Writer) *cobra.Command {
 	var jsonOut bool
 	cmd := &cobra.Command{
@@ -1094,10 +1257,18 @@ func newSupervisorReloadCmd(stdout, stderr io.Writer) *cobra.Command {
 		Long: `Send a reload signal to the running supervisor, causing it to
 immediately re-read the registry and reconcile all cities. Use this
 after killing a child process to force the supervisor to detect the
-change and restart it without waiting for the next patrol tick.`,
+change and restart it without waiting for the next patrol tick.
+
+The reload also re-reads write_auth_verify_key from supervisor.toml and
+swaps the write-auth verifying keys in place, so a key can be enrolled,
+rotated, or revoked without a restart. The command prints the key ids
+the reload added, removed, or replaced, and exits 1 when the supervisor
+refused the new key list and kept the current keys. Other
+supervisor.toml settings, read_auth_verify_key included, take effect
+only when the supervisor restarts.`,
 		Args: cobra.NoArgs,
 		RunE: func(_ *cobra.Command, _ []string) error {
-			if reloadSupervisorJSON(stdout, stderr, jsonOut) != 0 {
+			if reloadSupervisorReport(stdout, stderr, jsonOut) != 0 {
 				return errExit
 			}
 			return nil
@@ -1118,7 +1289,7 @@ func reloadSupervisorJSON(stdout, stderr io.Writer, jsonOut bool) int {
 		fmt.Fprintln(stderr, "gc supervisor reload: supervisor is not running; start it with 'gc supervisor start'") //nolint:errcheck
 		return 1
 	}
-	conn, err := net.DialTimeout("unix", sockPath, 2*time.Second)
+	conn, err := localsocket.Dial(sockPath, 2*time.Second)
 	if err != nil {
 		fmt.Fprintln(stderr, "gc supervisor reload: supervisor is not running; start it with 'gc supervisor start'") //nolint:errcheck
 		return 1
@@ -1128,24 +1299,11 @@ func reloadSupervisorJSON(stdout, stderr io.Writer, jsonOut bool) int {
 	conn.SetReadDeadline(time.Now().Add(supervisorReloadWaitTimeout + 5*time.Second)) //nolint:errcheck
 	buf := make([]byte, 64)
 	n, _ := conn.Read(buf)
-	resp := strings.TrimSpace(string(buf[:n]))
-	switch resp {
-	case "ok":
-		if jsonOut {
-			return writeLifecycleActionJSONOrExit(stdout, stderr, "gc supervisor reload", lifecycleActionJSON{
-				Command: "supervisor reload",
-				Action:  "reload",
-				Message: "Reconciliation triggered.",
-			})
-		}
-		fmt.Fprintln(stdout, "Reconciliation triggered.") //nolint:errcheck
-		return 0
-	case "busy":
-		fmt.Fprintln(stderr, "gc supervisor reload: reconcile queue is busy; try again shortly") //nolint:errcheck
-		return 1
-	case "timeout":
-		fmt.Fprintln(stderr, "gc supervisor reload: reconcile did not finish before timeout") //nolint:errcheck
-		return 1
+	// The bare verb replies with the outcome alone; it carries no write-auth
+	// key report.
+	switch outcome := supervisorReloadOutcome(strings.TrimSpace(string(buf[:n]))); outcome {
+	case supervisorReloadOK, supervisorReloadBusy, supervisorReloadTimeout:
+		return writeSupervisorReloadReply(stdout, stderr, jsonOut, supervisorReloadReply{Outcome: outcome})
 	}
 	fmt.Fprintln(stderr, "gc supervisor reload: supervisor not responding (may be shutting down); try 'gc supervisor start'") //nolint:errcheck
 	return 1
@@ -1153,6 +1311,7 @@ func reloadSupervisorJSON(stdout, stderr io.Writer, jsonOut bool) int {
 
 // managedCity tracks a running CityRuntime inside the supervisor.
 type managedCity struct {
+	managedCityPlatformState
 	cr         *CityRuntime
 	name       string // city name at launch — used for name-drift detection
 	started    bool
@@ -1227,19 +1386,24 @@ func stopManagedCity(mc *managedCity, cityPath string, stderr io.Writer) error {
 	if mc == nil {
 		return nil
 	}
-	// A stopped city has no silent stores. If it starts again, it finds out anew.
-	defer beads.DefaultStoreWatch().DropCity(cityPath)
+	defer func() {
+		if mc.closer != nil {
+			mc.closer.Close() //nolint:errcheck
+		}
+	}()
 	mc.cancel()
 	timeout := managedCityStopTimeout(mc)
 	var stopErr error
 	if timeout > 0 {
 		select {
 		case <-mc.done:
+			quiesced, err := waitForCityStoreQuiesce(mc, stderr)
+			if err != nil {
+				stopBeadsProviderAfterQuiesceDrain(mc, cityPath, quiesced)
+				return err
+			}
 			if err := shutdownBeadsProvider(cityPath); err != nil {
 				fmt.Fprintf(stderr, "gc supervisor: city '%s': bead store: %v\n", mc.name, err) //nolint:errcheck
-			}
-			if mc.closer != nil {
-				mc.closer.Close() //nolint:errcheck
 			}
 			return nil
 		case <-time.After(timeout):
@@ -1281,20 +1445,21 @@ func stopManagedCity(mc *managedCity, cityPath string, stderr io.Writer) error {
 			stopErr = fmt.Errorf("city %q did not exit within %s after forced shutdown", mc.name, forceTimeout)
 		}
 	}
+	quiesced, err := waitForCityStoreQuiesce(mc, stderr)
+	if err != nil {
+		stopBeadsProviderAfterQuiesceDrain(mc, cityPath, quiesced)
+		return errors.Join(stopErr, err)
+	}
 	if err := shutdownBeadsProvider(cityPath); err != nil {
 		fmt.Fprintf(stderr, "gc supervisor: city '%s': bead store: %v\n", mc.name, err) //nolint:errcheck
-	}
-	if mc.closer != nil {
-		mc.closer.Close() //nolint:errcheck
 	}
 	return stopErr
 }
 
-func stopManagedCityPreservingSessions(mc *managedCity, cityPath string, stderr io.Writer) error {
+func stopManagedCityPreservingSessions(mc *managedCity, _ string, stderr io.Writer) error {
 	if mc == nil {
 		return nil
 	}
-	defer beads.DefaultStoreWatch().DropCity(cityPath)
 	if mc.cr != nil {
 		mc.cr.preserveSessionsOnShutdown()
 	}
@@ -1380,6 +1545,7 @@ func configureSupervisorRuntime() {
 // and runs until canceled.
 func runSupervisor(stdout, stderr io.Writer) int {
 	configureSupervisorRuntime()
+	markProgramShadowLongLived()
 
 	if pid := supervisorAlive(); pid != 0 {
 		fmt.Fprintf(stderr, "gc supervisor: supervisor already running (PID %d)\n", pid) //nolint:errcheck
@@ -1457,15 +1623,20 @@ func runSupervisor(stdout, stderr io.Writer) int {
 		return requestSupervisorShutdown(stderr, registry.SupervisorEventRecorder(), shutdownCtl, cancel, mode, trigger)
 	}
 
-	// Reconcile channel — triggers immediate reconciliation from SIGHUP
-	// or the "reload" socket command.
+	// Reconcile channel — triggers immediate reconciliation from the reload
+	// signal, where the platform has one, or the "reload" endpoint command.
 	reconcileCh := make(chan reconcileRequest, 1)
 
-	// Signal handler: SIGINT/SIGTERM → shutdown, SIGHUP → immediate reconcile.
+	// Signal handler: SIGINT/SIGTERM → shutdown, SIGHUP → immediate reconcile
+	// where the platform delivers it. supervisorControlSignals owns that set;
+	// the loop below stays platform-neutral because a signal it never receives
+	// costs nothing.
 	sigCh := make(chan os.Signal, 2)
-	defer claimSigterm(sigtermLeave)()
-	supervisorSignalNotify(sigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+	supervisorSignalNotify(sigCh, supervisorControlSignals()...)
 	defer signal.Stop(sigCh)
+	if hint := supervisorReloadSignalHint(); hint != "" {
+		fmt.Fprintln(stderr, hint) //nolint:errcheck
+	}
 	shutdownSignalsDone := make(chan struct{})
 	defer close(shutdownSignalsDone)
 	go supervisorSignalLoop(sigCh, shutdownSignalsDone, requestShutdown, func() {
@@ -1682,10 +1853,6 @@ func runSupervisor(stdout, stderr io.Writer) int {
 		notifySdState(stderr, sdnotify.Watchdog)
 	}
 
-	// The first city that starts may already have a store that doesn't answer.
-	stopStoreAlerts := startStoreAlerts(ctx, reg, registry, stderr)
-	defer stopStoreAlerts()
-
 	// Initial reconcile.
 	safeReconcile()
 
@@ -1700,14 +1867,26 @@ func runSupervisor(stdout, stderr io.Writer) int {
 			// Ticker and initial reconciles are not reloads and must
 			// not emit RELOADING.
 			notifySdState(stderr, sdnotify.Reloading)
+			// Rotate write-auth verifying keys from the current
+			// supervisor.toml and hand the outcome to a reporting client
+			// before reconciling. Only the key set changes; cities and their
+			// sessions are untouched.
+			req.reportWriteAuthKeys(reloadSupervisorWriteAuthKeys(apiMux, stderr))
 			safeReconcile()
 			// Also poke all running cities so they immediately reconcile
 			// their agents (e.g. after a child process was killed).
 			snap := registry.Snapshot()
 			for _, v := range snap.all {
-				if v.Started && v.cs != nil {
-					v.cs.Poke()
+				if !v.Started || v.cs == nil {
+					continue
 				}
+				// A view's state is always its runtime's *controllerState.
+				cs, ok := v.cs.(*controllerState)
+				if !ok || cs == nil {
+					fmt.Fprintf(stderr, "gc supervisor: reload: city '%s': state %T has no controller wake; not poked\n", v.Name, v.cs) //nolint:errcheck // best-effort stderr
+					continue
+				}
+				cs.wakeOf().Enqueue(wakeReasonSupervisor, reconcilekey.Allocator()) // reload: re-plan each city
 			}
 			// Per sd_notify(3) a reload ends with READY=1.
 			notifySdState(stderr, sdnotify.Ready)
@@ -1788,11 +1967,59 @@ type initFailRecord struct {
 	configMod time.Time // mtime of city.toml at last failure
 	lastError string    // last error message for user-facing feedback
 	dirAbsent int       // consecutive failures where the city directory is gone
-	// bdFingerprint is the city's bd binary (cityBDBinary) at the last
-	// failure. A changed bd (a `brew upgrade beads`, a downgrade, or a
-	// replaced pinned binary) clears any backoff, structural included: the
-	// failure may have been bd's.
-	bdFingerprint bdBinaryFingerprint
+	// bd is the city's bd binary (cityBDBinary) at the last failure. A
+	// changed bd (a `brew upgrade beads`, a downgrade, a replaced pinned
+	// binary, or bd appearing or disappearing) clears any backoff,
+	// structural included: the failure may have been bd's.
+	bd supervisorBDState
+}
+
+// supervisorBDRead is how the supervisor's look at a city's bd ended.
+type supervisorBDRead int
+
+const (
+	// supervisorBDUnrecorded is a record no bd was looked at for; it never
+	// counts as a change.
+	supervisorBDUnrecorded supervisorBDRead = iota
+	// supervisorBDFound is a bd found and identified.
+	supervisorBDFound
+	// supervisorBDMissing is no bd found (not on PATH, or the pin is gone).
+	supervisorBDMissing
+	// supervisorBDUnreadable is a bd found but not identified.
+	supervisorBDUnreadable
+)
+
+// supervisorBDState is the city's bd binary as the init backoff sees it:
+// bdBinaryID (bdVersionFingerprint) when it was identified, else only how
+// the look ended and the path found. Error text is never part of it, so a bd
+// that stays missing or unreadable is the same state on every look and
+// never resets the backoff.
+type supervisorBDState struct {
+	read supervisorBDRead
+	path string     // the bd found; empty when missing
+	id   bdBinaryID // set when read == supervisorBDFound
+}
+
+// supervisorBDFingerprint identifies the bd binary a city runs
+// (cityBDBinary) for the init backoff, through currentBDBinaryFingerprint.
+func supervisorBDFingerprint(cityPath string) supervisorBDState {
+	path, id, err := currentBDBinaryFingerprint(cityBDBinary(cityPath))
+	switch {
+	case errors.Is(err, errBDNotFound):
+		return supervisorBDState{read: supervisorBDMissing}
+	case err != nil:
+		return supervisorBDState{read: supervisorBDUnreadable, path: path}
+	}
+	return supervisorBDState{read: supervisorBDFound, path: path, id: id}
+}
+
+// initFailureBDChanged reports whether the city's bd binary differs from the
+// one recorded at its last init failure. An unrecorded state is not a change.
+func initFailureBDChanged(cityPath string, recorded supervisorBDState) bool {
+	if recorded.read == supervisorBDUnrecorded {
+		return false
+	}
+	return supervisorBDFingerprint(cityPath) != recorded
 }
 
 const staleCityDirAbsentThreshold = 3
@@ -1804,56 +2031,16 @@ const staleCityDirAbsentThreshold = 3
 // trigger (#4484).
 const structuralInitFailureBackoff = time.Hour
 
-// initFailureClass is how the supervisor retries a failed city init.
-type initFailureClass int
-
-const (
-	// initFailureTransient retries with capped exponential backoff.
-	initFailureTransient initFailureClass = iota
-	// initFailureStructural waits structuralInitFailureBackoff.
-	initFailureStructural
-	// initFailureMigrationPending is bd 1.4 refusing a store still at the bd
-	// 1.3 schema until the operator runs `bd migrate schema` in it. gc never
-	// migrates, and cannot see the operator do it, so it re-checks every
-	// migrationPendingRetryInterval: the city starts within a minute of the
-	// last store being migrated instead of staying parked for an hour.
-	initFailureMigrationPending
-	// initFailureStoreAhead is a store already migrated to a schema the
-	// city's bd does not know (bd 1.3.x over a store bd 1.4 migrated, owner
-	// scenario D4). Installing bd 1.4 fixes it, which a changed bd binary
-	// notices at once; until then it re-checks every
-	// migrationPendingRetryInterval, never the structural hour.
-	initFailureStoreAhead
-)
-
-// classifyInitFailureMessage classifies an init failure message. Mirrors
-// runtime.IsSessionGone's message-substring classification style for
-// external-subprocess errors with no typed sentinel available.
-func classifyInitFailureMessage(msg string) initFailureClass {
-	if isMigrationPendingRefusal(msg) {
-		return initFailureMigrationPending
-	}
-	if isStoreAheadOfBD13Refusal(msg) {
-		return initFailureStoreAhead
-	}
-	// An out-of-range bd (supervisorCheckBDRange) is structural too: only
-	// installing another bd fixes it, and a changed bd binary clears the
-	// backoff at once (initFailureBDChanged).
-	if strings.Contains(msg, "schema version mismatch") || isBDOutOfRangeMessage(msg) {
-		return initFailureStructural
-	}
-	return initFailureTransient
-}
-
 // isStructuralInitFailureMessage reports whether msg indicates an init
 // failure that no amount of retrying -- or editing city.toml -- can ever
-// resolve, e.g. a gateway-owned schema only its administrator can migrate.
-// A pending migration the operator can run (bd 1.4's "binary expects vM")
-// and a store ahead of bd ("binary knows up to vM", fixed by installing
-// bd 1.4) are not structural; see initFailureMigrationPending and
-// initFailureStoreAhead.
+// resolve, e.g. a bd schema-version gate ("database is at vN, binary
+// knows up to vM"), which requires an out-of-band bd binary upgrade, or an
+// out-of-range bd (supervisorCheckBDRange), which only installing or pinning
+// another bd (or GC_BD_VERSION_GUARD=warn) fixes.
+// Mirrors runtime.IsSessionGone's message-substring classification style
+// for external-subprocess errors with no typed sentinel available.
 func isStructuralInitFailureMessage(msg string) bool {
-	return classifyInitFailureMessage(msg) == initFailureStructural
+	return strings.Contains(msg, "schema version mismatch") || isBDOutOfRangeMessage(msg)
 }
 
 // initFailureBackoffDelay computes the retry backoff for the count-th
@@ -1861,14 +2048,10 @@ func isStructuralInitFailureMessage(msg string) bool {
 // backoff (10s doubling to a 5-minute ceiling, unchanged from before
 // #4484); structural failures (see isStructuralInitFailureMessage) back
 // off to structuralInitFailureBackoff immediately, since the standard
-// escalation cannot help a failure retrying will never resolve. A pending
-// migration re-checks every migrationPendingRetryInterval.
+// escalation cannot help a failure retrying will never resolve.
 func initFailureBackoffDelay(count int, msg string) time.Duration {
-	switch classifyInitFailureMessage(msg) {
-	case initFailureStructural:
+	if isStructuralInitFailureMessage(msg) {
 		return structuralInitFailureBackoff
-	case initFailureMigrationPending, initFailureStoreAhead:
-		return migrationPendingRetryInterval
 	}
 	exp := count - 1
 	if exp > 5 {
@@ -1879,109 +2062,6 @@ func initFailureBackoffDelay(count int, msg string) time.Duration {
 		delay = 5 * time.Minute
 	}
 	return delay
-}
-
-// supervisorBDFingerprint identifies the bd binary a city runs
-// (cityBDBinary) for the init backoff. A variable so tests can model a
-// `brew upgrade beads`.
-var supervisorBDFingerprint = func(cityPath string) bdBinaryFingerprint {
-	fp, _ := currentBDBinaryFingerprint(cityBDBinary(cityPath))
-	return fp
-}
-
-// initFailureBDChanged reports whether the city's bd binary differs from the
-// one recorded at its last init failure. An unrecorded or unreadable binary
-// is not a change.
-func initFailureBDChanged(cityPath string, recorded bdBinaryFingerprint) bool {
-	if recorded.Path == "" {
-		return false
-	}
-	now := supervisorBDFingerprint(cityPath)
-	if now.Path == "" {
-		return false
-	}
-	return now.Path != recorded.Path || now.Size != recorded.Size || !now.ModTime.Equal(recorded.ModTime)
-}
-
-// initFailureBDSeries is the series ("1.3", "1.4"; "" when unread) of the bd
-// the city's bd runners exec, its workspace pin else the bd on PATH
-// (cityBDBinary, read through cachedBDVersion), for classifying an init
-// failure. A variable so tests pin it.
-var initFailureBDSeries = func(cityPath string) string {
-	v, err := cachedBDVersion(cityBDBinary(cityPath))
-	if err != nil || !v.Parsed {
-		return ""
-	}
-	return v.Series
-}
-
-// initFailureScopeProxied reports whether the bd scope an init failure names
-// (migrationEventScopeFromMessage) is on bd's proxied-server path, and for a
-// failure that names no listed scope, whether any scope of the city is. A
-// variable so tests choose the topology.
-var initFailureScopeProxied = func(cityPath, msg string) bool {
-	scopes := migrationEventScopes(cityPath)
-	if kind, name, ok := migrationEventScopeFromMessage(msg); ok {
-		for _, s := range scopes {
-			if s.Kind == kind && s.Name == name {
-				return s.Proxied
-			}
-		}
-	}
-	for _, s := range scopes {
-		if s.Proxied {
-			return true
-		}
-	}
-	return false
-}
-
-// noteInitFailureStoreAheadOfBD13 marks an init failure of the city at
-// cityPath as a store ahead of bd 1.3.x (noteStoreAheadOfBD13) when the city
-// runs a bd 1.3.x and the failing scope is proxied, so
-// classifyInitFailureMessage gives it the store-ahead class. It reads the bd
-// version and the scope topology only for a failure that carries
-// bd13ProxiedOpenRefusedRE.
-func noteInitFailureStoreAheadOfBD13(cityPath, msg string) string {
-	if !bd13ProxiedOpenRefusedRE.MatchString(msg) || strings.Contains(msg, storeOpenedByNewerBDNote) {
-		return msg
-	}
-	series := initFailureBDSeries(cityPath)
-	if series != "1.3" {
-		return msg
-	}
-	return noteStoreAheadOfBD13(msg, initFailureScopeProxied(cityPath, msg), series)
-}
-
-// initFailureStoreAheadRemedy is the remedy the supervisor logs when an init
-// failure's class is store-ahead: storeAheadOfBD13Remedy for the bd the city
-// runs (cityBDBinary), so a city that pins its bd is asked to pin a bd 1.4.x.
-// For any other class it reads nothing and returns "".
-func initFailureStoreAheadRemedy(cityPath string, class initFailureClass) string {
-	if class != initFailureStoreAhead {
-		return ""
-	}
-	return storeAheadOfBD13Remedy(cityBDBinary(cityPath))
-}
-
-// supervisorPrepareCity is the supervisor's critical city initialization. A
-// variable so tests can fail it with a chosen message.
-var supervisorPrepareCity = prepareCityForSupervisor
-
-// supervisorPrepareFailure is the city.create failure code and the init
-// failure message startOneCity records when the city's preparation
-// (supervisorPrepareCity) fails with err. A preparation that found the city's
-// controller lock held (under bd 1.3.x the store-ahead check takes it to read
-// the stores; supervisorStoreAheadCheck) failed as startOneCity fails when it
-// takes the lock to run the city, and is recorded as that controller-lock
-// failure: `gc start`, `gc register` and `gc init` retry a start once the
-// holder has let go, but only for that failure
-// (retrySupervisorCityStartAfterControllerLock).
-func supervisorPrepareFailure(err error) (code, msg string) {
-	if errors.Is(err, errControllerAlreadyRunning) {
-		return "controller_lock_failed", fmt.Sprintf("controller lock: %v; init: %v", errControllerAlreadyRunning, err)
-	}
-	return "city_init_failed", fmt.Sprintf("init: %v", err)
 }
 
 // supervisorBootStepReportThreshold is how long a named boot step has to take
@@ -2089,7 +2169,6 @@ func reconcileCities(
 	// init (self-removed from cities + recorded backoff) and was then
 	// unregistered — without this, re-registering the fixed city would
 	// inherit the old backoff.
-	var forgotten []string
 	cr.BatchUpdate(func(
 		_ map[string]*managedCity,
 		_ map[string]cityInitProgress,
@@ -2104,13 +2183,9 @@ func reconcileCities(
 		for path := range initFailures {
 			if _, ok := desired[path]; !ok {
 				delete(initFailures, path)
-				forgotten = append(forgotten, path)
 			}
 		}
 	})
-	for _, path := range forgotten {
-		beads.DefaultStoreWatch().DropCity(path)
-	}
 
 	// Detect name drift: if a running city's registry name changed,
 	// schedule a stop/restart so live routing matches registry identity.
@@ -2242,7 +2317,6 @@ func startOneCity(
 			) {
 				delete(initFailures, path)
 			})
-			beads.DefaultStoreWatch().DropCity(path)
 		}
 		return
 	}
@@ -2252,11 +2326,6 @@ func startOneCity(
 	tomlPath := filepath.Join(path, "city.toml")
 	var skipInit bool
 	var ifr *initFailRecord
-	// retriedFailure is the failure whose backoff a config or bd change cut
-	// short. Its record is deleted for the retry, so a failure of that retry
-	// starts its new record from it: re-failing with the same refusal is
-	// then still a re-check, not a transition into the pending class.
-	retriedFailure := ""
 	cr.ReadCallback(func(
 		_ map[string]*managedCity,
 		_ map[string]cityInitProgress,
@@ -2276,10 +2345,10 @@ func startOneCity(
 		if info, err := os.Stat(tomlPath); err == nil && info.ModTime().After(ifr.configMod) {
 			configChanged = true
 		}
-		// A changed bd binary may have been the failure (a bd upgrade that
-		// needs a migration, a downgrade below a migrated store, or the fix
-		// for either), so it retries now, whatever the class.
-		bdChanged := !configChanged && initFailureBDChanged(path, ifr.bdFingerprint)
+		// A changed bd binary may have been the failure, or its fix (a bd
+		// upgrade past a schema gate, a repaired pin), so the city retries
+		// now, whatever the failure's class.
+		bdChanged := !configChanged && initFailureBDChanged(path, ifr.bd)
 		if !configChanged && !bdChanged {
 			return
 		}
@@ -2287,7 +2356,6 @@ func startOneCity(
 			fmt.Fprintf(stderr, "gc supervisor: city '%s': bd binary changed since the last init failure; retrying now\n", name) //nolint:errcheck
 		}
 		// Config or bd changed — reset backoff and retry.
-		retriedFailure = ifr.lastError
 		cr.BatchUpdate(func(
 			_ map[string]*managedCity,
 			_ map[string]cityInitProgress,
@@ -2315,17 +2383,13 @@ func startOneCity(
 	// it (the pre-runtime branches, and publishManagedCity for everything
 	// after it) or needs it cleared, so the delete belongs here, once.
 	recordInitFailure := func(cityName, msg string) {
-		msg = noteInitFailureStoreAheadOfBD13(path, msg)
 		fmt.Fprintln(stderr, logutil.FormatFatalLine(msg))                              //nolint:errcheck // best-effort stderr
 		fmt.Fprintf(stderr, "gc supervisor: city '%s': %s (skipping)\n", cityName, msg) //nolint:errcheck
 		var configMod time.Time
 		if info, stErr := os.Stat(tomlPath); stErr == nil {
 			configMod = info.ModTime()
 		}
-		bdFingerprint := supervisorBDFingerprint(path)
-		class := classifyInitFailureMessage(msg)
-		aheadRemedy := initFailureStoreAheadRemedy(path, class)
-		emitPending := false
+		bd := supervisorBDFingerprint(path)
 		cr.BatchUpdate(func(
 			_ map[string]*managedCity,
 			initStatus map[string]cityInitProgress,
@@ -2335,46 +2399,34 @@ func startOneCity(
 			delete(initStatus, path)
 			ifrec := initFailures[path]
 			if ifrec == nil {
-				ifrec = &initFailRecord{lastError: retriedFailure}
+				ifrec = &initFailRecord{}
 				initFailures[path] = ifrec
 			}
-			// The pending latch is the previous failure's class: it clears
-			// when the city leaves the class (another failure, or a
-			// successful init removing the record). The event also fires
-			// when bd refuses another store, so each refused store is named.
-			prevClass := initFailureTransient
-			if ifrec.lastError != "" {
-				prevClass = classifyInitFailureMessage(ifrec.lastError)
-			}
-			wasPending := prevClass == initFailureMigrationPending
-			emitPending = class == initFailureMigrationPending && (!wasPending || migrationPendingStoreChanged(ifrec.lastError, msg))
 			ifrec.count++
 			ifrec.dirAbsent = 0
 			delay := initFailureBackoffDelay(ifrec.count, msg)
 			ifrec.backoff = time.Now().Add(delay)
 			ifrec.configMod = configMod
 			ifrec.lastError = msg
-			ifrec.bdFingerprint = bdFingerprint
+			ifrec.bd = bd
 			switch {
-			case class == initFailureMigrationPending && !wasPending:
-				fmt.Fprintf(stderr, "gc supervisor: city '%s': beads store migration pending: bd refuses a store still at the bd 1.3 schema until `%s` runs in it, and gc never migrates. Run `gc start %s` or `gc doctor` for every store's steps (back up first; the migration is one-way). Re-checking every %s.\n", cityName, bdMigrateSchemaCommand, path, delay) //nolint:errcheck
-			case class == initFailureMigrationPending:
-				fmt.Fprintf(stderr, "gc supervisor: city '%s': beads store migration pending, next check in %s\n", cityName, delay) //nolint:errcheck
-			case class == initFailureStoreAhead && prevClass != initFailureStoreAhead:
-				fmt.Fprintf(stderr, "gc supervisor: city '%s': beads store ahead of bd: a newer bd has migrated or opened it, and %s must not be used on it: %s. Run `gc start %s` for every store. Re-checking every %s, and at once when the bd binary changes.\n", cityName, cityBDLabel(bdFingerprint), aheadRemedy, path, delay) //nolint:errcheck
-			case class == initFailureStoreAhead:
-				fmt.Fprintf(stderr, "gc supervisor: city '%s': beads store ahead of bd, next check in %s\n", cityName, delay) //nolint:errcheck
-			case class == initFailureStructural && isBDOutOfRangeMessage(msg):
-				fmt.Fprintf(stderr, "gc supervisor: city '%s': STRUCTURAL init failure: %s is outside the supported range; install or pin a supported bd (the city retries as soon as the bd binary changes), or set %s in the supervisor's environment, next check in %s\n", cityName, cityBDLabel(bdFingerprint), bdVersionGuardOverrideText(), delay) //nolint:errcheck
-			case class == initFailureStructural:
-				fmt.Fprintf(stderr, "gc supervisor: city '%s': STRUCTURAL init failure (retrying cannot resolve this — needs an out-of-band fix), next check in %s\n", cityName, delay) //nolint:errcheck
+			case isBDOutOfRangeMessage(msg):
+				fmt.Fprintf(stderr, "gc supervisor: city '%s': STRUCTURAL init failure: the city's bd is outside the supported range; install or pin a supported bd, or set %s in the supervisor's environment, next check in %s\n", cityName, bdVersionGuardOverrideText(), delay) //nolint:errcheck
+			case isStructuralInitFailureMessage(msg):
+				fmt.Fprintf(stderr, "gc supervisor: city '%s': STRUCTURAL init failure (retrying cannot resolve this — needs an out-of-band fix; a changed bd binary retries at once), next check in %s\n", cityName, delay) //nolint:errcheck
 			default:
 				fmt.Fprintf(stderr, "gc supervisor: city '%s': init failure #%d, next retry in %s\n", cityName, ifrec.count, delay) //nolint:errcheck
 			}
 		})
-		if emitPending {
-			recordMigrationPendingEvent(path, cityName, msg, stderr)
-		}
+	}
+
+	// A worker site's city is the remote controller's: the supervisor builds
+	// no runtime for it, whichever city the supervisor itself was started in.
+	// Each attempt re-reads the descriptor, so removing a stray one clears it.
+	if err := refuseCityStartOnWorkerSite(path); err != nil {
+		emitPendingCityCreateFailure(cr, path, name, "city_init_failed", err, stderr)
+		recordInitFailure(name, err.Error())
+		return
 	}
 
 	if err := ensureLegacyNamedPacksCached(path); err != nil {
@@ -2402,6 +2454,57 @@ func startOneCity(
 	}
 	applyRuntimeCityIdentity(cfg, cityName)
 
+	// Latch the session reconciler before any init: a refused city must not
+	// start its bead store or open its event log.
+	var reconcilerBoot strings.Builder
+	wiring, wiringErr := newControllerWiringLoggingTo(cfg, path, reconcilerModeLookupEnv, stderr, &reconcilerBoot)
+	logSupervisorReconcilerBoot(stderr, path, cityName, reconcilerBoot.String())
+	if wiringErr != nil {
+		emitPendingCityCreateFailure(cr, path, cityName, "session_reconciler_refused", wiringErr, stderr)
+		recordInitFailure(cityName, wiringErr.Error())
+		return
+	}
+
+	// A city this supervisor already runs holds its own controller lock, so
+	// the lock below would refuse it as a foreign controller and record a
+	// spurious init failure. publishManagedCity re-checks under its lock; this
+	// is the early answer for the common case.
+	if cr.Has(path) {
+		return
+	}
+
+	// Take the controller lock BEFORE any init, as `gc start` does
+	// (cmd_start.go): init starts the bead-store provider and builds the city
+	// runtime, whose storage boot gate can create a binding (genesis). A start
+	// that loses the lock — to a standalone controller, to `gc stop` retiring
+	// the provider, to a storage migration holding it for its whole run — must
+	// not have touched the city first. The lock is released on every return
+	// below unless the city goroutine takes it over, and it is released last:
+	// the deferred close runs after each branch's own cleanup.
+	if err := ensureCityScaffold(path); err != nil {
+		emitPendingCityCreateFailure(cr, path, cityName, "city_init_failed", err, stderr)
+		recordInitFailure(cityName, fmt.Sprintf("runtime scaffold: %v", err))
+		return
+	}
+	lock, lockErr := acquireControllerLock(path)
+	if lockErr != nil {
+		fmt.Fprintf(stderr, "gc supervisor: city '%s': controller lock: %v\n", cityName, lockErr) //nolint:errcheck
+		emitPendingCityCreateFailure(cr, path, cityName, "controller_lock_failed", lockErr, stderr)
+		recordInitFailure(cityName, fmt.Sprintf("controller lock: %v", lockErr))
+		return
+	}
+	lockHandedOff := false
+	defer func() {
+		if !lockHandedOff {
+			lock.Close() //nolint:errcheck // releasing the flock cannot fail meaningfully
+		}
+	}()
+	// This process may have resolved the city through the one-shot funnel on
+	// an earlier boot, or while it was stopped and before a `gc storage
+	// migrate`. The pre-registration reads below (the provider snapshot, the
+	// v2 boot census) must not answer from that memo.
+	retireCityFunnelForBoot(path)
+
 	// Track initialization progress for the API.
 	cr.BatchUpdate(func(
 		_ map[string]*managedCity,
@@ -2423,9 +2526,8 @@ func startOneCity(
 			initStatus[path] = cityInitProgress{name: cityName, status: status}
 		})
 	}); err != nil {
-		code, msg := supervisorPrepareFailure(err)
-		emitPendingCityCreateFailure(cr, path, cityName, code, err, stderr)
-		recordInitFailure(cityName, msg)
+		emitPendingCityCreateFailure(cr, path, cityName, "city_init_failed", err, stderr)
+		recordInitFailure(cityName, fmt.Sprintf("init: %v", err))
 		return
 	}
 
@@ -2451,6 +2553,11 @@ func startOneCity(
 		fmt.Fprintf(stderr, "gc supervisor: city '%s' has [api] port=%d which is ignored under supervisor mode\n", //nolint:errcheck
 			cityName, cfg.API.Port)
 	}
+
+	// The city's K8s pod informer lives as long as the city: until its context
+	// ends, or until this function gives up before the city goroutine owns it.
+	adoptInformer, releaseInformer := leaseK8sPodInformer(true)
+	defer releaseInformer()
 
 	var sp runtime.Provider
 	spErr := runPostPrepareStep("creating_session_provider", func() error {
@@ -2487,32 +2594,35 @@ func startOneCity(
 		eventProv = fr
 	}
 
+	// The O6 safety net, now that the bead store is up and the city's event
+	// recorder is open, and before the socket or the runtime sees the latch: a default v2 its own boot would refuse
+	// runs legacy, loudly (reconcile_boot_fallback.go).
+	var fallbackLog strings.Builder
+	_ = applyV2DefaultBootFallback(wiring, path, cityName, cfg, rec, &fallbackLog)
+	if fallbackLog.Len() > 0 {
+		fmt.Fprintf(stderr, "gc supervisor: city '%s': %s", cityName, fallbackLog.String()) //nolint:errcheck
+	}
+
 	dops := newDrainOps(sp)
 	poolSessions := computePoolSessions(cfg, cityName, path, sp)
 	poolDeathHandlers := computePoolDeathHandlers(cfg, cityName, path, sp, stderr)
 	watchTargets := config.WatchTargets(prov, cfg, path)
 	configRev := config.Revision(fsys.OSFS{}, prov, cfg, path)
-	pokeCh := make(chan struct{}, 1)
-	configDirty := &atomic.Bool{}
 	forceShutdown := &atomic.Bool{}
-	reloadReqCh := make(chan reloadRequest)
 	cityCtx, cityCancel := context.WithCancel(context.Background())
+	adoptInformer(cityCtx)
 	done := make(chan struct{})
 	mc := &managedCity{name: cityName, cancel: cityCancel, done: done, closer: fr}
-
-	convergenceReqCh := make(chan convergenceRequest, 16)
-	controlDispatcherCh := make(chan struct{}, 1)
 
 	var cityRuntime *CityRuntime
 	if err := runPostPrepareStep("building_city_runtime", func() error {
 		var runtimeErr error
-		cityRuntime, runtimeErr = newCityRuntime(CityRuntimeParams{
+		cityRuntime, runtimeErr = newCityRuntime(wiring.runtimeParams(CityRuntimeParams{
 			CityPath:                path,
 			CityName:                cityName,
 			TomlPath:                tomlPath,
 			WatchTargets:            watchTargets,
 			ConfigRev:               configRev,
-			ConfigDirty:             configDirty,
 			Cfg:                     cfg,
 			SP:                      sp,
 			Publication:             publication,
@@ -2523,10 +2633,6 @@ func startOneCity(
 			PoolSessions:            poolSessions,
 			PoolDeathHandlers:       poolDeathHandlers,
 			ForceStopShutdown:       forceShutdown,
-			ReloadReqCh:             reloadReqCh,
-			ConvergenceReqCh:        convergenceReqCh,
-			PokeCh:                  pokeCh,
-			ControlDispatcherCh:     controlDispatcherCh,
 			TranscriptMetaEnabled:   transcriptmeta.Enabled(),
 			OnStarted: func() {
 				cr.UpdateCallback(path, func(m *managedCity) {
@@ -2542,9 +2648,16 @@ func startOneCity(
 			LogPrefix: "gc supervisor",
 			Stdout:    stdout,
 			Stderr:    stderr,
-		})
+		}))
 		return runtimeErr
 	}); err != nil {
+		// The recorder is this city's rotation owner: left open, its
+		// [events.mirror] copier would hold the mirror lock for the life of
+		// the supervisor, and every retry's copier would wait on it.
+		cityCancel()
+		if fr != nil {
+			fr.Close() //nolint:errcheck
+		}
 		emitPendingCityCreateFailure(cr, path, cityName, "city_runtime_failed", err, stderr)
 		recordInitFailure(cityName, fmt.Sprintf("city runtime: %v", err))
 		return
@@ -2571,8 +2684,8 @@ func startOneCity(
 		return
 	}
 	cs.ct = cityRuntime.crashTrack()
-	cs.pokeCh = pokeCh
-	cs.configDirty = configDirty
+	wireControllerWakeSignals(cs, wiring.wake)
+	cs.configDirty = wiring.configDirty
 	cs.services = cityRuntime.svc
 	cityRuntime.setControllerState(cs)
 
@@ -2582,10 +2695,7 @@ func startOneCity(
 	// restart (ga-n2d Gap C). Best-effort, mirrors runController — a sweep
 	// failure must never block city startup.
 	_ = runPostPrepareStep("releasing_stale_name_claims", func() error {
-		if cs.cityBeadStore == nil {
-			return nil
-		}
-		if released, err := sessionpkg.ReleaseStaleConfiguredNameClaims(cs.cityBeadStore, cfg, cityName); err != nil {
+		if released, err := releaseStaleNameClaimsAtStartup(cs, cfg, cityName); err != nil {
 			fmt.Fprintf(stderr, "gc supervisor: city '%s': stale name-claim sweep: %v\n", cityName, err) //nolint:errcheck
 		} else if released > 0 {
 			fmt.Fprintf(stderr, "gc supervisor: city '%s': released %d stale configured name claim(s) at startup\n", cityName, released) //nolint:errcheck
@@ -2595,6 +2705,9 @@ func startOneCity(
 
 	_ = runPostPrepareStep("starting_bead_event_watcher", func() error {
 		cs.startBeadEventWatcher(cityCtx)
+		cs.startAutocloseSweep(cityCtx)
+		cs.startOpSweep(cityCtx)
+		cs.startConversationLaneHost(cityCtx, wiring.mode)
 		cs.startMaintenanceLoop(cityCtx)
 		return nil
 	})
@@ -2632,6 +2745,9 @@ func startOneCity(
 	// where an early panic deletes a non-existent entry, leaving a
 	// zombie after the post-launch insertion.
 	alreadyRunning := publishManagedCity(cr, path, mc)
+	if !alreadyRunning {
+		forgetSupervisorReconcilerBoot(path)
+	}
 	if alreadyRunning {
 		cr.BatchUpdate(func(
 			_ map[string]*managedCity,
@@ -2649,29 +2765,6 @@ func startOneCity(
 		return
 	}
 
-	// Acquire controller lock to prevent split-brain with standalone
-	// controllers (mirrors runController in controller.go).
-	lock, lockErr := acquireControllerLock(path)
-	if lockErr != nil {
-		fmt.Fprintf(stderr, "gc supervisor: city '%s': controller lock: %v\n", cityName, lockErr) //nolint:errcheck
-		cityCancel()
-		cityRuntime.shutdown()
-		if fr != nil {
-			fr.Close() //nolint:errcheck
-		}
-		cr.BatchUpdate(func(
-			cities map[string]*managedCity,
-			_ map[string]cityInitProgress,
-			_ map[string]*initFailRecord,
-			_ map[string]*panicRecord,
-		) {
-			delete(cities, path)
-		})
-		emitPendingCityCreateFailure(cr, path, cityName, "controller_lock_failed", lockErr, stderr)
-		recordInitFailure(cityName, fmt.Sprintf("controller lock: %v", lockErr))
-		return
-	}
-
 	// The lock holder — and only the lock holder — is this process's
 	// residency answer for the city. The runtime above already opened its
 	// binding, but registering it at construction time would let a
@@ -2683,10 +2776,9 @@ func startOneCity(
 	// Start controller socket AFTER the alreadyRunning check so we
 	// never destroy a live city's socket or leak a listener.
 	sockPath := controllerSocketPath(path)
-	lis, lisErr := startControllerSocket(path, controllerHostingSupervisor, cityCancel, forceShutdown, configDirty, reloadReqCh, convergenceReqCh, pokeCh, controlDispatcherCh)
+	lis, lisErr := startControllerSocket(path, controllerHostingSupervisor, cityCancel, forceShutdown, wiring.configDirty, wiring.reloadReqCh, wiring.convergenceReqCh, wiring.wake)
 	if lisErr != nil {
 		fmt.Fprintf(stderr, "gc supervisor: city '%s': controller socket: %v\n", cityName, lisErr) //nolint:errcheck
-		lock.Close()                                                                               //nolint:errcheck // no socket to race with
 		cityCancel()
 		cityRuntime.shutdown()
 		if fr != nil {
@@ -2712,7 +2804,6 @@ func startOneCity(
 		fmt.Fprintf(stderr, "gc supervisor: city '%s': controller token: %v\n", cityName, tokenErr) //nolint:errcheck
 		lis.Close()                                                                                 //nolint:errcheck
 		os.Remove(sockPath)                                                                         //nolint:errcheck
-		lock.Close()                                                                                //nolint:errcheck // lock released last
 		cityCancel()
 		cityRuntime.shutdown()
 		if fr != nil {
@@ -2735,7 +2826,6 @@ func startOneCity(
 		fmt.Fprintf(stderr, "gc supervisor: city '%s': writing controller token: %v\n", cityName, err) //nolint:errcheck
 		lis.Close()                                                                                    //nolint:errcheck
 		os.Remove(sockPath)                                                                            //nolint:errcheck
-		lock.Close()                                                                                   //nolint:errcheck // lock released last
 		cityCancel()
 		cityRuntime.shutdown()
 		if fr != nil {
@@ -2768,6 +2858,7 @@ func startOneCity(
 		ul.SetUnlinkOnClose(false)
 	}
 
+	lockHandedOff = true // the city goroutine releases it last
 	go func(n, p string, cityFr *events.FileRecorder, l net.Listener, sock string, origSockInfo os.FileInfo, lk *os.File) {
 		// Recovery and close(done) defer is pushed FIRST so it
 		// executes LAST (Go LIFO), preserving the invariant that
@@ -2796,11 +2887,16 @@ func startOneCity(
 					defer func() { recover() }() //nolint:errcheck
 					cityRuntime.shutdown()
 				}()
-				if err := shutdownBeadsProvider(p); err != nil {
-					fmt.Fprintf(stderr, "gc supervisor: city '%s': bead store: %v\n", n, err) //nolint:errcheck
+				quiesceErr := quiesceCityStoreWork(mc, stderr)
+				if quiesceErr == nil {
+					if err := shutdownBeadsProvider(p); err != nil {
+						fmt.Fprintf(stderr, "gc supervisor: city '%s': bead store: %v\n", n, err) //nolint:errcheck
+					}
+				} else {
+					fmt.Fprintf(stderr, "gc supervisor: city '%s': bead store: %v\n", n, quiesceErr) //nolint:errcheck
 				}
-				// Close the file recorder (only on panic — normal exit
-				// leaves it for the external caller via mc.closer).
+				// Close the file recorder. A normal exit leaves it to the
+				// stop that removed the city (mc.closer), unless none did.
 				if cityFr != nil {
 					cityFr.Close() //nolint:errcheck
 				}
@@ -2834,6 +2930,7 @@ func startOneCity(
 			} else {
 				// Normal exit (context canceled) — reset panic counter
 				// and remove from map in a single critical section.
+				removed := false
 				cr.BatchUpdate(func(
 					cities map[string]*managedCity,
 					_ map[string]cityInitProgress,
@@ -2841,8 +2938,17 @@ func startOneCity(
 					panicHistory map[string]*panicRecord,
 				) {
 					delete(panicHistory, p)
-					deleteManagedCityIfCurrent(cities, p, mc)
+					removed = deleteManagedCityIfCurrent(cities, p, mc)
 				})
+				// A stop removes the city from the map before it cancels
+				// it, then closes the recorder via mc.closer. A city canceled
+				// in place (its controller socket's stop) removed itself
+				// just now, so no stop will: close the recorder here, outside
+				// the registry lock, or its [events.mirror] copier holds the
+				// mirror lock for the life of the supervisor.
+				if removed && cityFr != nil {
+					cityFr.Close() //nolint:errcheck
+				}
 			}
 			// Signal completion last — ensures all cleanup is done before
 			// waiters (shutdown/unregister paths) proceed.
@@ -2870,9 +2976,13 @@ func startOneCity(
 		cityRuntime.run(cityCtx)
 	}(cityName, path, fr, lis, sockPath, sockInfo, lock)
 
+	// Recorded after newCityRuntime: its order dispatcher read the event head
+	// its never-run event orders start from, so an order on controller.started
+	// sees this one.
 	rec.Record(events.Event{Type: events.ControllerStarted, Actor: "gc"})
 	telemetry.RecordControllerLifecycle(context.Background(), "started")
 	fmt.Fprintf(stdout, "Launching city '%s' (%s)\n", cityName, path) //nolint:errcheck
+	warnBdInventoryAtControllerStart(path, cfg, rec)
 }
 
 func emitPendingCityCreateResult(cr *cityRegistry, path, cityName string, stderr io.Writer) {
@@ -2967,6 +3077,7 @@ func publishManagedCity(cr *cityRegistry, path string, mc *managedCity) bool {
 		// runs after that reconciliation completes.
 		mc.status = "starting_agents"
 		cities[path] = mc
+		mc.markPublished(path)
 		delete(initStatus, path)
 		delete(initFailures, path) // clear backoff on successful init
 	})
@@ -2976,6 +3087,10 @@ func publishManagedCity(cr *cityRegistry, path string, mc *managedCity) bool {
 func loadSupervisorCityConfig(cityPath string) (*config.City, *config.Provenance, error) {
 	return loadCityConfigWithBuiltinPacks(cityPath)
 }
+
+// supervisorPrepareCity is the supervisor's per-city init step: a seam, so a
+// test can observe that it runs only under the controller lock.
+var supervisorPrepareCity = prepareCityForSupervisor
 
 // prepareCityForSupervisor runs the critical city initialization steps
 // that cmd_start.go performs before runController. Without these, cities
@@ -2997,6 +3112,12 @@ func prepareCityForSupervisor(cityPath, cityName string, cfg *config.City, stder
 	if err := config.ValidateRigs(cfg.Rigs, config.EffectiveHQPrefix(cfg)); err != nil {
 		return fmt.Errorf("validate rigs: %w", err)
 	}
+	if err := config.ValidateRigFederationLayout(cityPath, cfg); err != nil {
+		return fmt.Errorf("validate rigs: %w", err)
+	}
+	for _, w := range config.RigFederationWarnings(cfg.Rigs) {
+		fmt.Fprintf(stderr, "gc supervisor: city '%s': warning: %s\n", cityName, w) //nolint:errcheck // best-effort stderr
+	}
 	if err := config.ValidateServices(cfg.Services); err != nil {
 		return fmt.Errorf("validate services: %w", err)
 	}
@@ -3007,8 +3128,7 @@ func prepareCityForSupervisor(cityPath, cityName string, cfg *config.City, stder
 		return fmt.Errorf("validate services: %w", err)
 	}
 
-	// The bd range `gc start` enforces (checkHardDependencies), before
-	// anything runs bd.
+	// The bd version range, before anything runs bd (PHASE3 P3-08).
 	if err := supervisorCheckBDRange(cityPath, cityName, stderr); err != nil {
 		return err
 	}
@@ -3028,12 +3148,6 @@ func prepareCityForSupervisor(cityPath, cityName string, cfg *config.City, stder
 	// Resolve rig paths and start bead store lifecycle.
 	resolveRigPaths(cityPath, cfg.Rigs)
 	if err := runStep("starting_bead_store", func() error {
-		// Under bd 1.3.x, the store-ahead check `gc start` applies before
-		// registration (bd 1.3.x would otherwise open a migrated proxied
-		// store). It reads every store, so it reports and times as this step.
-		if err := supervisorStoreAheadCheck(cityPath, cfg); err != nil {
-			return err
-		}
 		return startBeadsLifecycle(cityPath, cityName, cfg, stderr)
 	}); err != nil {
 		return fmt.Errorf("beads lifecycle: %w", err)
@@ -3045,6 +3159,17 @@ func prepareCityForSupervisor(cityPath, cityName string, cfg *config.City, stder
 	}); err != nil {
 		fmt.Fprintf(stderr, "gc supervisor: city '%s': beads health: %v\n", cityName, err) //nolint:errcheck
 		// Non-fatal.
+	}
+	// One live city per bead store: refuse the city while another live city
+	// uses one of its stores as the same rig, or either city uses it as its
+	// city store, before the start's own writes to them (the blocked-flag
+	// repair, the controller). The refusal is an ordinary init failure,
+	// retried on the short backoff, so the city starts once the other city
+	// stops or its record expires.
+	if err := runStep("checking_shared_bead_stores", func() error {
+		return checkSharedBeadStores(cityPath, cityName, cfg, stderr, fmt.Sprintf("gc supervisor: city '%s'", cityName))
+	}); err != nil {
+		return err
 	}
 	// One-shot is_blocked repair after a bd upgrade (beads#7037). Best-effort:
 	// it warns and retries on the next start instead of failing this one.
@@ -3144,12 +3269,17 @@ func prepareCityForSupervisor(cityPath, cityName string, cfg *config.City, stder
 	return nil
 }
 
-// effectiveProviderName returns the provider name respecting GC_SESSION env override.
+// effectiveProviderName returns the runtime provider selection after applying
+// the GC_SESSION override and the platform default.
 func effectiveProviderName(configured string) string {
+	result := configured
 	if v := os.Getenv("GC_SESSION"); v != "" {
-		return v
+		result = v
 	}
-	return configured
+	if result == "" {
+		return sessionProviderRuntimeDefault
+	}
+	return result
 }
 
 // supervisorBuildAgentsFn returns a buildFn suitable for CityRuntimeParams.

@@ -1,3 +1,5 @@
+//go:build unix
+
 package core
 
 import (
@@ -30,8 +32,6 @@ func fakeGCBin(t *testing.T, body string) (binDir, logPath string) {
 // combined output. It drops the inherited settings named in skipEnv, which
 // each test supplies itself, puts binDir first on PATH so the script reaches
 // the fake gc, and then appends extraEnv.
-//
-//nolint:unparam // on main other pack-script tests run through this helper too (#7264); on hotfix/1.5.1 only escalate.sh does
 func runPackScript(t *testing.T, script, binDir string, skipEnv map[string]struct{}, extraEnv []string, args ...string) (string, error) {
 	t.Helper()
 	cmd := exec.Command("bash", append([]string{script}, args...)...)

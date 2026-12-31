@@ -8,6 +8,7 @@ import (
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/reconcilekey"
 	"github.com/gastownhall/gascity/internal/session"
 )
 
@@ -128,7 +129,7 @@ func TestDoSessionWake_DemandOnlySingletonReportsItWillNotStart(t *testing.T) {
 				now:                       time.Now,
 				withdrawQueuedWaitNudges:  func(string, []string) error { return nil },
 				cityUsesManagedReconciler: func(string) bool { return false },
-				pokeController:            func(string) error { return nil },
+				pokeController:            func(string, reconcilekey.Key) error { return nil },
 			}
 
 			var stdout, stderr bytes.Buffer

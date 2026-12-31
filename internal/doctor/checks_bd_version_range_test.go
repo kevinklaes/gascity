@@ -6,6 +6,9 @@ import (
 	"testing"
 )
 
+// The check only renders the caller's verdict: the range, its messages and
+// its fix hints come from the gc command's bd version policy, so the rows
+// below carry stand-in text.
 func TestBDVersionRangeCheck(t *testing.T) {
 	for _, tt := range []struct {
 		name        string
@@ -16,47 +19,66 @@ func TestBDVersionRangeCheck(t *testing.T) {
 		wantFixHint string
 	}{
 		{
-			name:        "bd 1.3 in range",
-			report:      BDVersionRangeReport{Version: "1.3.4", Parsed: true, Supported: true, Series: "1.3"},
+			name:        "in range",
+			report:      BDVersionRangeReport{Raw: "bd version 1.4.0", Version: "1.4.0", Parsed: true, Supported: true, Series: "1.4"},
+			wantStatus:  StatusOK,
+			wantMessage: "bd 1.4.0 (supported)",
+		},
+		{
+			name:        "in range prerelease",
+			report:      BDVersionRangeReport{Raw: "bd version 1.4.0-rc.4 (Build: x)", Version: "1.4.0-rc.4", Parsed: true, Supported: true, Series: "1.4"},
+			wantStatus:  StatusOK,
+			wantMessage: "bd 1.4.0-rc.4 (supported)",
+		},
+		{
+			name:        "linked series prerelease in range",
+			report:      BDVersionRangeReport{Raw: "bd version 1.5.0-rc.1", Version: "1.5.0-rc.1", Parsed: true, Supported: true, Series: "1.5"},
+			wantStatus:  StatusOK,
+			wantMessage: "bd 1.5.0-rc.1 (supported)",
+		},
+		{
+			name:        "older series in range",
+			report:      BDVersionRangeReport{Raw: "bd version 1.3.4", Version: "1.3.4", Parsed: true, Supported: true, Series: "1.3"},
 			wantStatus:  StatusOK,
 			wantMessage: "bd 1.3.4 (supported)",
 		},
 		{
-			name:        "bd 1.4 in range",
-			report:      BDVersionRangeReport{Version: "1.4.0", Parsed: true, Supported: true, Series: "1.4"},
-			wantStatus:  StatusOK,
-			wantMessage: "bd 1.4.0 (supported; uses the bd CLI for all stores)",
-		},
-		{
-			name: "bd 1.5 out of range",
+			name: "out of range",
 			report: BDVersionRangeReport{
-				Version: "1.5.0", Parsed: true, Series: "1.5",
-				Message: "bd v1.5.0 is not supported", FixHint: "install a bd 1.3.x or 1.4.x release",
+				Raw: "bd version 1.6.0", Version: "1.6.0", Parsed: true, Series: "1.6",
+				Message: "range message", FixHint: "range fix",
 			},
 			wantStatus:  StatusError,
-			wantMessage: "bd v1.5.0 is not supported",
-			wantFixHint: "install a bd 1.3.x or 1.4.x release",
+			wantMessage: "range message",
+			wantFixHint: "range fix",
 		},
 		{
 			name: "out of range under the guard override",
 			report: BDVersionRangeReport{
-				Version: "1.5.0", Parsed: true, Series: "1.5",
-				Message: "bd v1.5.0 is not supported", GuardOverride: "GC_BD_VERSION_GUARD=warn",
+				Raw: "bd version 1.6.0", Version: "1.6.0", Parsed: true, Series: "1.6",
+				Message: "range message", FixHint: "range fix", GuardOverride: "GUARD=warn",
 			},
 			wantStatus:  StatusWarning,
-			wantMessage: "bd v1.5.0 is not supported (allowed by GC_BD_VERSION_GUARD=warn)",
+			wantMessage: "range message (allowed by GUARD=warn)",
+			wantFixHint: "range fix",
 		},
 		{
 			name:        "unparseable",
 			report:      BDVersionRangeReport{Raw: "bd version dev"},
 			wantStatus:  StatusWarning,
-			wantMessage: `bd version not recognized ("bd version dev")`,
+			wantMessage: `bd version not recognized ("bd version dev"); supported range not checked`,
+		},
+		{
+			name:        "empty",
+			report:      BDVersionRangeReport{},
+			wantStatus:  StatusWarning,
+			wantMessage: `bd version not recognized (""); supported range not checked`,
 		},
 		{
 			name:        "read error",
-			err:         errors.New("bd not found"),
+			err:         errors.New("exit status 2"),
 			wantStatus:  StatusWarning,
-			wantMessage: "could not read bd version: bd not found",
+			wantMessage: "could not read bd version: exit status 2",
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -75,11 +97,14 @@ func TestBDVersionRangeCheck(t *testing.T) {
 			if calls != 1 {
 				t.Fatalf("reader called %d times, want 1", calls)
 			}
-			if r.Name != "bd-version-range" || r.Status != tt.wantStatus || !strings.HasPrefix(r.Message, tt.wantMessage) {
+			if r.Name != "bd-version-range" || r.Status != tt.wantStatus || r.Message != tt.wantMessage {
 				t.Fatalf("result = %+v, want status %v and message %q", r, tt.wantStatus, tt.wantMessage)
 			}
-			if tt.wantFixHint != "" && r.FixHint != tt.wantFixHint {
+			if r.FixHint != tt.wantFixHint {
 				t.Fatalf("FixHint = %q, want %q", r.FixHint, tt.wantFixHint)
+			}
+			if strings.Contains(r.Message, "bd CLI") {
+				t.Fatalf("message %q names the bd CLI transport; the check reports the range only", r.Message)
 			}
 		})
 	}

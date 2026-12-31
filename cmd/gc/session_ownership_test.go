@@ -70,7 +70,7 @@ type ownershipFixture struct {
 
 func newOwnershipFixture(t *testing.T) *ownershipFixture {
 	t.Helper()
-	env := newReconcilerTestEnv()
+	env := newReconcilerTestEnv(t)
 	env.cfg = &config.City{Agents: []config.Agent{{Name: ownershipPoolTemplate, MaxActiveSessions: intPtr(4)}}}
 	backing := beads.NewMemStore()
 	env.store = backing
@@ -131,12 +131,7 @@ func (f *ownershipFixture) assertCacheStale(t *testing.T) {
 // drain ack (the state the next tick would stop the worker from).
 func (f *ownershipFixture) beginInFlightOrphanedDrain(t *testing.T, reason string, acked bool) {
 	t.Helper()
-	ds := &drainState{
-		startedAt:  f.env.clk.Now(),
-		deadline:   f.env.clk.Now().Add(time.Hour),
-		reason:     reason,
-		generation: 1,
-	}
+	ds := beginDrainForTest(t, f.env.store, f.env.dt, f.session.ID, reason, f.env.clk.Now(), f.env.clk.Now().Add(time.Hour))
 	if acked {
 		if err := setReconcilerDrainAckMetadata(f.env.sp, ownershipWorkerName, ds); err != nil {
 			t.Fatalf("setReconcilerDrainAckMetadata: %v", err)
@@ -146,7 +141,15 @@ func (f *ownershipFixture) beginInFlightOrphanedDrain(t *testing.T, reason strin
 		}
 		ds.ackSet = true
 	}
-	f.env.dt.set(f.session.ID, ds)
+}
+
+// ageBeyondWakeGrace backdates the tick's snapshot of the worker's last wake past
+// wakeUndesiredGrace. The fixture wakes the worker on the frozen tick it then
+// drops demand on, which is the wake-vs-demand race the INC-003 grace defers; a
+// test whose subject is the orphaned drain begin ages the row first. Only the
+// snapshot is written, so the cache stays stale as the fixture requires.
+func (f *ownershipFixture) ageBeyondWakeGrace() {
+	f.session.Metadata["last_woke_at"] = f.env.clk.Now().Add(-wakeUndesiredGrace - time.Minute).UTC().Format(time.RFC3339)
 }
 
 // stopObservation reports whether the tick stopped or is stopping the worker,
@@ -240,7 +243,10 @@ func ownershipDeciders() []ownershipDecider {
 		{
 			name:         "orphaned drain begin (not-desired live arm)",
 			negativeStop: "drain:orphaned",
-			drive:        func(_ *testing.T, f *ownershipFixture) { notDesired(f) },
+			drive: func(_ *testing.T, f *ownershipFixture) {
+				f.ageBeyondWakeGrace()
+				notDesired(f)
+			},
 		},
 		{
 			name:         "orphaned drain in flight (tracked, not yet acked)",
@@ -319,6 +325,7 @@ func TestOwnershipVeto_LogsOnce(t *testing.T) {
 // publishing the ack that stops the worker.
 func TestOwnershipVeto_InFlightOrphanedDrainCanceledWhenClaimAppears(t *testing.T) {
 	f := newOwnershipFixture(t)
+	f.ageBeyondWakeGrace()
 	f.env.reconcileWithPoolDesiredAndDrainOps([]beads.Bead{f.session}, map[string]int{}, f.dops)
 	if ds := f.env.dt.get(f.session.ID); ds == nil || ds.reason != "orphaned" {
 		t.Fatalf("tick 1: drain = %+v, want an orphaned drain (test premise)", ds)
@@ -339,6 +346,14 @@ func TestOwnershipVeto_DeliberateInFlightDrainsNotCanceled(t *testing.T) {
 		t.Run(reason, func(t *testing.T) {
 			f := newOwnershipFixture(t)
 			f.claimOutOfProcess(t)
+			if reason == "user-hold" {
+				// A user-hold drain is in flight only while the row holds the
+				// intent; without it the drain is released (userHoldDrainReleased).
+				f.env.setSessionMetadata(&f.session, map[string]string{
+					"held_until":   f.env.clk.Now().Add(100 * time.Hour).UTC().Format(time.RFC3339),
+					"sleep_intent": "user-hold",
+				})
+			}
 			f.beginInFlightOrphanedDrain(t, reason, false)
 			f.env.reconcileWithPoolDesiredAndDrainOps([]beads.Bead{f.session}, map[string]int{}, f.dops)
 			if ds := f.env.dt.get(f.session.ID); ds == nil || ds.reason != reason {
@@ -357,6 +372,7 @@ func TestLiveClaimDrainReasonCancelable(t *testing.T) {
 		"idle":                      false,
 		"user-hold":                 false,
 		executionStalledDrainReason: false,
+		idleRespawnDrainReason:      false,
 	} {
 		if got := liveClaimDrainReasonCancelable(reason); got != want {
 			t.Errorf("liveClaimDrainReasonCancelable(%q) = %v, want %v", reason, got, want)
@@ -403,7 +419,7 @@ func TestOwnershipVeto_MaxSessionAgeUnaffected(t *testing.T) {
 func TestSessionOwnsLiveClaim(t *testing.T) {
 	t.Run("nothing stamped", func(t *testing.T) {
 		f := newOwnershipFixture(t)
-		owns, claimID, err := sessionOwnsLiveClaim("", f.env.cfg, f.env.store, nil, f.env.sessionInfo(f.session.ID))
+		owns, claimID, err := sessionOwnsLiveClaim("", f.env.cfg, f.env.store, testSeatWork("", f.env.cfg, f.env.store, nil), f.env.sessionInfo(f.session.ID))
 		if owns || claimID != "" || err != nil {
 			t.Fatalf("sessionOwnsLiveClaim = (%v, %q, %v), want (false, \"\", nil)", owns, claimID, err)
 		}
@@ -412,7 +428,7 @@ func TestSessionOwnsLiveClaim(t *testing.T) {
 		f := newOwnershipFixture(t)
 		f.claimOutOfProcess(t)
 		f.assertCacheStale(t)
-		owns, claimID, err := sessionOwnsLiveClaim("", f.env.cfg, f.env.store, nil, f.env.sessionInfo(f.session.ID))
+		owns, claimID, err := sessionOwnsLiveClaim("", f.env.cfg, f.env.store, testSeatWork("", f.env.cfg, f.env.store, nil), f.env.sessionInfo(f.session.ID))
 		if !owns || claimID != f.work.ID || err != nil {
 			t.Fatalf("sessionOwnsLiveClaim = (%v, %q, %v), want (true, %q, nil)", owns, claimID, err, f.work.ID)
 		}
@@ -420,7 +436,7 @@ func TestSessionOwnsLiveClaim(t *testing.T) {
 	t.Run("session bead read error fails safe", func(t *testing.T) {
 		f := newOwnershipFixture(t)
 		f.reads.arm(f.session.ID)
-		owns, _, err := sessionOwnsLiveClaim("", f.env.cfg, f.env.store, nil, f.env.sessionInfo(f.session.ID))
+		owns, _, err := sessionOwnsLiveClaim("", f.env.cfg, f.env.store, testSeatWork("", f.env.cfg, f.env.store, nil), f.env.sessionInfo(f.session.ID))
 		if !owns || err == nil {
 			t.Fatalf("sessionOwnsLiveClaim = (%v, %v), want claim held with the read error", owns, err)
 		}
@@ -430,7 +446,7 @@ func TestSessionOwnsLiveClaim(t *testing.T) {
 		if err := f.backing.SetMetadata(f.session.ID, beadmeta.CurrentClaimBeadIDMetadataKey, "gc-missing"); err != nil {
 			t.Fatal(err)
 		}
-		owns, claimID, err := sessionOwnsLiveClaim("", f.env.cfg, f.env.store, nil, f.env.sessionInfo(f.session.ID))
+		owns, claimID, err := sessionOwnsLiveClaim("", f.env.cfg, f.env.store, testSeatWork("", f.env.cfg, f.env.store, nil), f.env.sessionInfo(f.session.ID))
 		if owns || claimID != "gc-missing" || err != nil {
 			t.Fatalf("sessionOwnsLiveClaim = (%v, %q, %v), want (false, gc-missing, nil)", owns, claimID, err)
 		}
@@ -533,7 +549,7 @@ func TestSessionOwnsLiveClaim_StopsAtFoundBead(t *testing.T) {
 			tc.mutate(t, work)
 
 			cityBefore, aBefore, bBefore := city.count(), rigA.count(), rigB.count()
-			held, claimID, err := sessionOwnsLiveClaim("", cfg, city, rigStores, info)
+			held, claimID, err := sessionOwnsLiveClaim("", cfg, city, testSeatWork("", cfg, city, rigStores), info)
 			if err != nil || claimID != work.ID || held != tc.wantHeld {
 				t.Fatalf("sessionOwnsLiveClaim = (%v, %q, %v), want (%v, %q, nil)", held, claimID, err, tc.wantHeld, work.ID)
 			}
@@ -553,7 +569,7 @@ func TestSessionOwnsLiveClaim_StopsAtFoundBead(t *testing.T) {
 			t.Fatal(err)
 		}
 		aBefore, bBefore := rigA.count(), rigB.count()
-		held, _, err := sessionOwnsLiveClaim("", cfg, city, rigStores, info)
+		held, _, err := sessionOwnsLiveClaim("", cfg, city, testSeatWork("", cfg, city, rigStores), info)
 		if held || err != nil {
 			t.Fatalf("sessionOwnsLiveClaim = (%v, %v), want not held", held, err)
 		}

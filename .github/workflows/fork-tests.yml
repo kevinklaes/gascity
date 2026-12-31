@@ -1,0 +1,111 @@
+# Owned by the fork kevinklaes/gascity, not by upstream: the Go tests that need
+# more memory than the runners of our own server have. Our server keeps the
+# pull requests and the light checks. It pushes each commit to test here, to a
+# branch forgejo/<name>, and looks up the result of the run afterwards.
+#
+# Only our server pushes such branches, and none of upstream's workflows starts
+# on them. This workflow has no secrets.
+name: Fork tests
+
+on:
+  push:
+    branches: ["forgejo/**"]
+
+permissions: {}
+
+# A newer push to the same branch replaces the older run.
+concurrency:
+  group: fork-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  # What `make test-fast-parallel` runs, plus build and vet. Each part has a
+  # machine of its own, because one after the other they take over 70 minutes.
+  go:
+    name: ${{ matrix.part }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    strategy:
+      # One red part doesn't hide what the others would say.
+      fail-fast: false
+      matrix:
+        part: [build, core, cmd-gc-1, cmd-gc-2, cmd-gc-3, cmd-gc-4, cmd-gc-5, cmd-gc-6]
+    env:
+      # Compiling the cmd/gc test package takes about 9 GB, and the machine has
+      # 16: at most two compiles at a time.
+      GOFLAGS: -p=2
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - uses: ./.github/actions/go-mod-download # zizmor: ignore[self-repository]
+
+      # libicu-dev and a C++ compiler: cgo builds of go-icu-regex and gozstd.
+      # The rest: tests skip themselves when one of these is missing.
+      - name: Install system packages
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=5 update
+          sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
+            build-essential libicu-dev tmux jq lsof attr openssh-client
+
+      - name: Install dolt and bd at the deps.env pins
+        run: |
+          set -euo pipefail
+          # shellcheck source=/dev/null
+          source deps.env
+          .github/scripts/install-dolt-archive.sh "$DOLT_VERSION"
+          .github/scripts/install-bd-archive.sh "$BD_VERSION"
+
+      # A missing tool would turn into silent skips.
+      - name: Check the tools the tests look for
+        run: |
+          missing=0
+          for tool in go gcc g++ git jq tmux dolt bd lsof flock timeout python3 node getfattr ssh; do
+            if ! command -v "$tool"; then
+              echo "::error::$tool is not on PATH"
+              missing=1
+            fi
+          done
+          exit "$missing"
+
+      - name: Build
+        if: matrix.part == 'build'
+        run: make build
+
+      - name: Vet
+        if: matrix.part == 'build' && !cancelled()
+        run: make vet-go
+
+      - name: Small tests
+        if: matrix.part == 'build' && !cancelled()
+        run: |
+          set -euo pipefail
+          make test-fsys-darwin-compile
+          bash scripts/test-push-gate-lock.sh
+          bash scripts/test-local-concurrency.sh
+
+      # These packages are small, so three at a time fit.
+      - name: Core tests
+        if: matrix.part == 'core'
+        env:
+          GOFLAGS: -p=3
+        run: make -f Makefile -f .github/fork-tests.mk fork-core
+
+      - name: cmd/gc tests
+        if: startsWith(matrix.part, 'cmd-gc-')
+        env:
+          PART: ${{ matrix.part }}
+        run: make -f Makefile -f .github/fork-tests.mk fork-cmd-gc PART="${PART#cmd-gc-}"

@@ -56,7 +56,6 @@ esac
 platform_tuple="${os}-${arch}"
 expected_sha=""
 case "${version}:${platform_tuple}" in
-  # bd 1.4 requires Dolt >= 2.6.0 outside embedded mode (bd bridge gate).
   2.6.0:linux-amd64) expected_sha="a8d4c2e2e94b85fd3592cb80748044f846ccfd03d25a536ed1f754baf7da6401" ;;
   2.6.0:linux-arm64) expected_sha="6ca5cba6af38e6b52acd66fa23471e392f054f6bd15c0004498c491b9ba6ecde" ;;
   2.6.0:darwin-amd64) expected_sha="f20ed1ec96d06d627f601176e80cf630140a063ede0ebf125c28cf0ed4e789a2" ;;

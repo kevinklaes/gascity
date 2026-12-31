@@ -12,8 +12,10 @@ import (
 // loop and its CLI/API projections (beads ga-e3s, ga-zn8, ga-p5n).
 
 // StoreMaintenanceDonePayload is the typed payload for
-// gc.store.maintenance.done events. Emitted after a successful
-// maintenance cycle (backup snapshot + CALL DOLT_GC + smoke test).
+// gc.store.maintenance.done events. Emitted when a maintenance cycle
+// finishes without error, including a cycle the disk pre-flight skipped.
+// The production loop is observe-only for now (no backup snapshot, no
+// CALL DOLT_GC), so the event does not mean the store was compacted.
 type StoreMaintenanceDonePayload struct {
 	DurationSeconds float64 `json:"duration_s"`
 	BeforeBytes     int64   `json:"before_bytes"`
@@ -95,6 +97,40 @@ type BeadClaimReleasedPayload struct {
 // IsEventPayload marks BeadClaimReleasedPayload as an events.Payload variant.
 func (BeadClaimReleasedPayload) IsEventPayload() {}
 
+// BeadClaimFailedPayload is the typed payload for bead.claim_failed events. The
+// envelope's Subject is the routed bead a seat of Template could not claim.
+// SessionID and RuntimeEpoch name the seat: a session bead keeps its id across
+// restarts, and the epoch advances on each one, so together they tell a seat
+// retrying from a new seat. Error is the claim write's own error text without a
+// server request id, bounded in length: the form the claim-loop guard compares
+// to tell one failure repeating from unrelated ones. The envelope's Message
+// keeps the request id, an operator's handle on the server's log line.
+type BeadClaimFailedPayload struct {
+	Template     string `json:"template"`
+	SessionID    string `json:"session_id,omitempty"`
+	RuntimeEpoch int64  `json:"runtime_epoch,omitempty"`
+	Error        string `json:"error"`
+}
+
+// IsEventPayload marks BeadClaimFailedPayload as an events.Payload variant.
+func (BeadClaimFailedPayload) IsEventPayload() {}
+
+// BeadClaimLoopHeldPayload is the typed payload for bead.claim_loop_held
+// events. The envelope's Subject is the held bead. Failures is how many
+// distinct seats of Template have failed to claim it in this streak; Error (a
+// server request id removed) is the error they repeated when the hold began,
+// or the probe's when a failed probe extended it. HeldUntil is when the next
+// probe seat may be spawned for the bead if nothing changes before then.
+type BeadClaimLoopHeldPayload struct {
+	Template  string    `json:"template"`
+	Error     string    `json:"error"`
+	Failures  int       `json:"failures"`
+	HeldUntil time.Time `json:"held_until"`
+}
+
+// IsEventPayload marks BeadClaimLoopHeldPayload as an events.Payload variant.
+func (BeadClaimLoopHeldPayload) IsEventPayload() {}
+
 // HookClaimReclaimedStalePayload is the typed payload for hook.claim.reclaimed_stale
 // events (ga-7rj87d). Emitted when a scoped `bd reclaim --id BeadID` recovers a
 // candidate from PreviousOwner's stale lease and the retried claim in the same
@@ -113,11 +149,10 @@ func init() {
 	RegisterPayload(BeadWorktreeReapSkipped, BeadWorktreeReapSkippedPayload{})
 	RegisterPayload(BeadClaimRejected, BeadClaimRejectedPayload{})
 	RegisterPayload(BeadClaimReleased, BeadClaimReleasedPayload{})
+	RegisterPayload(BeadClaimFailed, BeadClaimFailedPayload{})
+	RegisterPayload(BeadClaimLoopHeld, BeadClaimLoopHeldPayload{})
 	RegisterPayload(HookClaimReclaimedStale, HookClaimReclaimedStalePayload{})
 	RegisterPayload(BeadsBlockedRecomputed, BlockedRecomputedPayload{})
-	RegisterPayload(BeadsSchemaMigrationPending, BeadsSchemaMigrationPendingPayload{})
-	RegisterPayload(BeadsStoreSilent, BeadsStoreSilencePayload{})
-	RegisterPayload(BeadsStoreRecovered, BeadsStoreSilencePayload{})
 }
 
 // StoreDiskWarnPayload is the typed payload for gc.store.disk_warn events.
@@ -185,10 +220,12 @@ const (
 	// serve; this is the agreement invariant breaking.
 	DemandClaimDivergence = "divergence"
 	// DemandClaimBlocked: the trigger row is still open, unassigned and
-	// route-matching, and the only thing marking it non-claimable is a blocking
-	// dependency — re-derived from the row's LIVE deps, not read off bd's
-	// denormalized is_blocked projection, which can lag a just-closed blocker and
-	// is absent from the payloads these reads actually return. No worker could
+	// route-matching, and the only thing marking it non-claimable is bd's own
+	// blocked status or a blocking dependency. A dependency block is re-derived
+	// from the row's LIVE deps, not read off bd's denormalized is_blocked
+	// projection, which can lag a just-closed blocker and is absent from the
+	// payloads these reads actually return; the blocked status is read directly
+	// off the row and needs no dependency read. No worker could
 	// have claimed the row, so it is NOT counted as a clean divergence (that
 	// metric must stay the agreement signal) — but it is not folded into benign
 	// either: a routed row the controller keeps counting while nobody can take it
@@ -249,66 +286,3 @@ type BlockedRecomputedPayload struct {
 
 // IsEventPayload marks BlockedRecomputedPayload as an events.Payload variant.
 func (BlockedRecomputedPayload) IsEventPayload() {}
-
-// BeadsSchemaMigrationPendingPayload is the typed payload for
-// beads.schema.migration_pending events: bd refuses a city store still at an
-// older schema until the operator migrates it.
-type BeadsSchemaMigrationPendingPayload struct {
-	// DBSchema is the store's schema version (66 for a bd 1.3 store).
-	DBSchema int `json:"db_schema"`
-	// BinarySchema is the schema the city's bd expects (74 for bd 1.4).
-	BinarySchema int `json:"binary_schema"`
-	// Scope is the store bd refused: "city" or "rig/<name>", as
-	// beads.blocked.recomputed names it. Empty when the init failure does not
-	// identify the scope.
-	Scope string `json:"scope"`
-	// Command is the operator's migration command for that scope, as gc
-	// start prints it: "cd <store dir> && BEADS_DIR=<store dir>/.beads bd
-	// migrate schema" for a store bd reaches itself, "cd <city> && gc bd
-	// --city <city> migrate schema" or "cd <city> && gc bd --city <city>
-	// --rig <name> migrate schema" for a store on gc's managed Dolt server,
-	// with --force for a store that syncs with a Dolt remote (run on one
-	// clone of that remote only). When the scope is not identified, or is
-	// not among the stores gc lists for the city (Scope still names it
-	// then), the bare per-store verb run with the city's bd: "bd migrate
-	// schema" (or --force), with a pinned bd's path in place of "bd". A
-	// store on gc's managed Dolt server whose `gc bd` runs another bd gets
-	// that bare verb too when the city pins a bd PATH cannot select (not
-	// named bd, or in a directory whose path holds the PATH list
-	// separator): gc start prints the store's `gc bd` row with a note on
-	// running the pin, and the row alone would migrate the store with the
-	// other bd. The bare form names no store, so it is not a command to run
-	// as it stands: run from a shell that exports BEADS_DIR, it acts on the
-	// store BEADS_DIR names. gc never runs it.
-	Command string `json:"command"`
-}
-
-// IsEventPayload marks BeadsSchemaMigrationPendingPayload as an events.Payload variant.
-func (BeadsSchemaMigrationPendingPayload) IsEventPayload() {}
-
-// BeadsStoreSilencePayload is the typed payload for beads.store.silent and
-// beads.store.recovered events.
-type BeadsStoreSilencePayload struct {
-	// City is the city's name.
-	City string `json:"city"`
-	// Stores are the stores that share the announcement.
-	Stores []SilentStore `json:"stores"`
-	// DurationSeconds is how long the stores were silent. It is left out while
-	// they still are.
-	DurationSeconds int64 `json:"duration_seconds,omitempty"`
-}
-
-// SilentStore is one store that bd doesn't answer for, or didn't.
-type SilentStore struct {
-	// Name is the rig's name, or "city" for the city's own store.
-	Name string `json:"name"`
-	// Path is the store's folder.
-	Path string `json:"path"`
-	// Since is the start of the first call without an answer.
-	Since time.Time `json:"since"`
-	// LastError is one line about the last call without an answer.
-	LastError string `json:"last_error"`
-}
-
-// IsEventPayload marks BeadsStoreSilencePayload as an events.Payload variant.
-func (BeadsStoreSilencePayload) IsEventPayload() {}

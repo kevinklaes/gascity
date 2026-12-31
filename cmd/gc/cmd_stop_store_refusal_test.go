@@ -56,76 +56,116 @@ func (s *refusingStopStore) Get(string) (beads.Bead, error) {
 	return beads.Bead{}, errStopStoreSchemaRefusal
 }
 
-// TestCmdStopBodyStopsAskingARefusingStore is final-review-A M4(a): with
-// bd 1.4 installed and the stores still at the 1.3 schema, gc stop asked the
-// refusing store again for every configured agent and every pool (34 printed
-// refusals on a default city, each costing a provider health/recover cycle),
-// so the stop ran past five minutes. The store is shutdown bookkeeping only:
-// after its first refusal gc stop must say so once, stop asking, and still
-// stop every running session from the runtime's own inventory.
+// TestCmdStopBodyStopsAskingARefusingStore is v1.5.2 #9903 (final-review-A
+// M4) on main: with bd 1.4 installed and the stores still at the 1.3 schema,
+// gc stop asked the refusing store again for every configured agent and every
+// pool (34 printed refusals on a default city, each costing a provider
+// health/recover cycle), so the stop ran past five minutes. The store is
+// shutdown bookkeeping only: after its first refusal gc stop must say so once,
+// stop asking, and still stop every running session from the runtime's own
+// inventory. That includes the session provider it builds next: loading the
+// provider's session-bead snapshot opens the store again and lists the
+// sessions once more, so the read count covers that opener too.
+//
+// On main a store that cannot list the city's sessions also leaves the stop
+// unconfirmed (#9271): on an unattested runtime the recorded-session sweep is
+// blind, and on any runtime so is the check of starts left creating. Dropping
+// the store must not turn either into a silent success, so the stop finishes
+// its work but exits nonzero without "City stopped.".
 func TestCmdStopBodyStopsAskingARefusingStore(t *testing.T) {
-	cityDir := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(cityDir, ".gc"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	maxWorkers := 3
-	cfg := &config.City{
-		Workspace: config.Workspace{Name: "refusing-store-city"},
-		Beads:     config.BeadsConfig{Provider: "file"},
-		Daemon:    config.DaemonConfig{ShutdownTimeout: "0s"},
-		Agents: []config.Agent{
-			{Name: "mayor", StartCommand: "sleep 1"},
-			{Name: "deacon", StartCommand: "sleep 1"},
-			{Name: "worker", StartCommand: "sleep 1", MaxActiveSessions: &maxWorkers},
-			{Name: "polecat", Dir: "rig1", StartCommand: "sleep 1", MaxActiveSessions: &maxWorkers},
+	for _, tc := range []struct {
+		name       string
+		unattested bool
+		want       string
+	}{
+		{
+			name: "attested runtime",
+			want: "gc stop: could not check for sessions left creating by an interrupted start",
 		},
-	}
-	writeStopLifecycleCityConfig(t, cityDir, cfg)
+		{
+			name:       "unattested runtime",
+			unattested: true,
+			want:       "gc stop: stop not confirmed: could not read the city's recorded sessions",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cityDir := t.TempDir()
+			if err := os.MkdirAll(filepath.Join(cityDir, ".gc"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			maxWorkers := 3
+			cfg := &config.City{
+				Workspace: config.Workspace{Name: "refusing-store-city"},
+				Beads:     config.BeadsConfig{Provider: "file"},
+				Daemon:    config.DaemonConfig{ShutdownTimeout: "0s"},
+				Agents: []config.Agent{
+					{Name: "mayor", StartCommand: "sleep 1"},
+					{Name: "deacon", StartCommand: "sleep 1"},
+					{Name: "worker", StartCommand: "sleep 1", MaxActiveSessions: &maxWorkers},
+					{Name: "polecat", Dir: "rig1", StartCommand: "sleep 1", MaxActiveSessions: &maxWorkers},
+				},
+			}
+			writeStopLifecycleCityConfig(t, cityDir, cfg)
 
-	store := &refusingStopStore{Store: beads.NewMemStore()}
-	oldOpen := openCityStoreForStop
-	t.Cleanup(func() { openCityStoreForStop = oldOpen })
-	openCityStoreForStop = func(string) (beads.Store, error) { return store, nil }
+			store := &refusingStopStore{Store: beads.NewMemStore()}
+			oldOpen := openCityStoreForStop
+			t.Cleanup(func() { openCityStoreForStop = oldOpen })
+			openCityStoreForStop = func(string) (beads.Store, error) { return store, nil }
 
-	sp := runtime.NewFake()
-	mayor := agent.SessionNameFor(cfg.Workspace.Name, "mayor", cfg.Workspace.SessionTemplate)
-	orphan := "refusing-store-city-orphan"
-	for _, name := range []string{mayor, orphan} {
-		if err := sp.Start(context.Background(), name, runtime.Config{}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	oldFactory := sessionProviderForStopCity
-	t.Cleanup(func() { sessionProviderForStopCity = oldFactory })
-	sessionProviderForStopCity = func(*config.City, string) (runtime.Provider, error) { return sp, nil }
-	overrideShutdownBeadsProviderForStop(t, func(string) error { return nil })
+			sp := runtime.NewFake()
+			sp.ListingUnattested = tc.unattested
+			mayor := agent.SessionNameFor(cfg.Workspace.Name, "mayor", cfg.Workspace.SessionTemplate)
+			orphan := "refusing-store-city-orphan"
+			for _, name := range []string{mayor, orphan} {
+				if err := sp.Start(context.Background(), name, runtime.Config{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// The stop builds its session provider through the production
+			// factories; only the runtime they build is the fake. A factory
+			// that loads the session-bead snapshot opens the store through
+			// its own opener, so point that opener at the refusing store
+			// too: its reads count with the stop's own.
+			oldBuild, oldOpenProviderStore := buildSessionProviderByName, openSessionProviderStore
+			t.Cleanup(func() { buildSessionProviderByName, openSessionProviderStore = oldBuild, oldOpenProviderStore })
+			buildSessionProviderByName = func(*config.City, string, config.SessionConfig, string, string) (runtime.Provider, error) {
+				return sp, nil
+			}
+			openSessionProviderStore = func(string) (beads.Store, error) { return store, nil }
+			storeStops := 0
+			overrideShutdownBeadsProviderForStop(t, func(string) error { storeStops++; return nil })
 
-	var stdout, stderr lockedBuffer
-	code := cmdStopBody(cityDir, cfg, false, &stdout, &stderr)
+			var stdout, stderr lockedBuffer
+			code := cmdStopBody(cityDir, cfg, false, &stdout, &stderr)
 
-	if code != 0 {
-		t.Fatalf("cmdStopBody() = %d, want 0; stdout=%q stderr=%q", code, stdout.String(), stderr.String())
-	}
-	if got := store.reads.Load(); got != 1 {
-		t.Fatalf("refusing store was read %d times during gc stop, want exactly 1 (the first refusal ends bead bookkeeping); stderr=%q", got, stderr.String())
-	}
-	errText := stderr.String()
-	if n := strings.Count(errText, "schema version mismatch"); n != 1 {
-		t.Fatalf("stderr carries the store refusal %d times, want once; stderr=%q", n, errText)
-	}
-	if n := strings.Count(errText, "gc stop: bead store unavailable"); n != 1 {
-		t.Fatalf("stderr carries the 'gc stop: bead store unavailable' notice %d times, want once; stderr=%q", n, errText)
-	}
-	if strings.Contains(errText, "pool bead lookup") {
-		t.Fatalf("stderr = %q, want no per-pool lookup against a store that already refused", errText)
-	}
-	for _, name := range []string{mayor, orphan} {
-		if sp.IsRunning(name) {
-			t.Fatalf("session %q still running after gc stop against a refusing store", name)
-		}
-	}
-	if !strings.Contains(stdout.String(), "City stopped.") {
-		t.Fatalf("stdout = %q, want City stopped.", stdout.String())
+			errText := stderr.String()
+			if got := store.reads.Load(); got != 1 {
+				t.Fatalf("refusing store was read %d times during gc stop, want exactly 1 (the first refusal ends bead bookkeeping, and the session provider is built without its session-bead snapshot); stderr=%q", got, errText)
+			}
+			if n := strings.Count(errText, "schema version mismatch"); n != 1 {
+				t.Fatalf("stderr carries the store refusal %d times, want once; stderr=%q", n, errText)
+			}
+			if n := strings.Count(errText, "gc stop: bead store unavailable"); n != 1 {
+				t.Fatalf("stderr carries the 'gc stop: bead store unavailable' notice %d times, want once; stderr=%q", n, errText)
+			}
+			if strings.Contains(errText, "pool bead lookup") {
+				t.Fatalf("stderr = %q, want no per-pool lookup against a store that already refused", errText)
+			}
+			for _, name := range []string{mayor, orphan} {
+				if sp.IsRunning(name) {
+					t.Fatalf("session %q still running after gc stop against a refusing store", name)
+				}
+			}
+			if code == 0 || strings.Contains(stdout.String(), "City stopped.") {
+				t.Fatalf("cmdStopBody() = %d over a store that refused its first read, want an unconfirmed stop; stdout=%q stderr=%q", code, stdout.String(), errText)
+			}
+			if !strings.Contains(errText, tc.want) {
+				t.Fatalf("stderr does not report %q; stderr=%q", tc.want, errText)
+			}
+			if storeStops == 0 {
+				t.Fatalf("the bead store was not retired after a stop that dropped it; stderr=%q", errText)
+			}
+		})
 	}
 }
 
@@ -151,5 +191,14 @@ func TestMarkCityStopSessionSleepReasonLeavesTheBookkeepingNoticeToItsCaller(t *
 	}
 	if strings.Contains(got, "without bead bookkeeping") {
 		t.Fatalf("stderr = %q: the helper announced that bookkeeping stops, but only its caller decides that", got)
+	}
+
+	// A store that answers the listing reports true, and so does an unbacked
+	// front door (no store to ask).
+	if !markCityStopSessionSleepReason(sessionFrontDoor(beads.NewMemStore()), &stderr) {
+		t.Fatal("markCityStopSessionSleepReason() = false against a store that answered, want true")
+	}
+	if !markCityStopSessionSleepReason(sessionFrontDoor(nil), &stderr) {
+		t.Fatal("markCityStopSessionSleepReason() = false with no store, want true")
 	}
 }

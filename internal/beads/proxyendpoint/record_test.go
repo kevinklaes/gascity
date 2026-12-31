@@ -58,7 +58,7 @@ func TestReadDecodesEveryFieldBdWrites(t *testing.T) {
 
 // TestReadDecodesTheDataPortProtocolMarker reads proxy.pid in bd's own
 // spelling: the documents below have the fields, in order, of a record beads
-// v1.4.0-rc.3 wrote for a live proxy (the values are placeholders), and the
+// v1.4.0 wrote for a live proxy (the values are placeholders), and the
 // same document as a bd from before the control_proto marker writes it.
 // Marshaling a Record and reading it back, as TestReadDecodesEveryFieldBdWrites
 // does, would agree with any tag spelling.
@@ -687,4 +687,24 @@ func quote(s string) string {
 		panic(err)
 	}
 	return string(out)
+}
+
+func TestSharesCityRoot(t *testing.T) {
+	city := t.TempDir()
+	rig := filepath.Join(city, "rigs", "r1")
+	if err := os.MkdirAll(filepath.Join(rig, ".beads"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if SharesCityRoot(city, rig) {
+		t.Fatal("a rig on its own default root shares the city's")
+	}
+	if err := os.WriteFile(filepath.Join(rig, ".beads", MetadataFileName), []byte(`{"dolt_data_dir":"../../../.beads/dolt"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !SharesCityRoot(city, rig) {
+		t.Fatal("a rig whose dolt_data_dir is the city's does not share its root")
+	}
+	if SharesCityRoot(city, city) {
+		t.Fatal("the city shares its own root")
+	}
 }

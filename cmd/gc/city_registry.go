@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/gastownhall/gascity/internal/api"
-	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/pathutil"
 	"github.com/gastownhall/gascity/internal/supervisor"
@@ -445,7 +444,6 @@ func (r *cityRegistry) CityState(name string) api.State {
 // included in snap.all by rebuildSnapshotLocked.
 func (r *cityRegistry) ListCities() []api.CityInfo {
 	snap := r.snap.Load()
-	outages := announcedStoreOutages()
 	out := make([]api.CityInfo, 0, len(snap.all))
 	for _, v := range snap.all {
 		ci := api.CityInfo{
@@ -465,9 +463,6 @@ func (r *cityRegistry) ListCities() []api.CityInfo {
 		// Init-failure cities include the error message.
 		if v.InitFailure != nil {
 			ci.Error = v.InitFailure.lastError
-		}
-		if len(outages) > 0 {
-			ci.StoreOutages = outages[beads.ResolveStoreFolder(v.Path)]
 		}
 		out = append(out, ci)
 	}
@@ -589,7 +584,7 @@ func (r *cityRegistry) toCityView(path string, mc *managedCity) *cityView {
 	// SAFETY: cs is a pointer to controllerState, which has its own internal
 	// RWMutex protecting all field access. API handlers that receive this pointer
 	// call methods like Config(), SessionProvider(), etc. which acquire cs.mu.RLock().
-	// The Poke() method only does a non-blocking channel send — no managedCity access.
+	// The Enqueue() method only does non-blocking channel sends — no managedCity access.
 	var cs api.State
 	if mc.cr != nil {
 		cs = mc.cr.cs
