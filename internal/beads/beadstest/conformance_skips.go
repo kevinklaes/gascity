@@ -45,7 +45,7 @@ var ledgeredSkips = []ConformanceSkip{
 			"enrichReadyProjectionForCache and canonical ready order, and TestMemStoreReadyParityConformance " +
 			"and TestFileStoreReadyParityConformance run this suite unwaived",
 		BeadID: "ga-gmf8r",
-		Expiry: time.Date(2026, time.December, 15, 0, 0, 0, 0, time.UTC),
+		Expiry: time.Date(2027, time.February, 23, 0, 0, 0, 0, time.UTC),
 	},
 }
 

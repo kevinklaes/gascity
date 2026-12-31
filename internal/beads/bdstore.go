@@ -2847,7 +2847,20 @@ func (s *BdStore) listByTier(query ListQuery) ([]Bead, error) {
 	return s.listViaBDList(query)
 }
 
+// listViaBDList reads the rows `bd list` returns for query. A query with IDs
+// asks bd only for those ids.
 func (s *BdStore) listViaBDList(query ListQuery) ([]Bead, error) {
+	if len(query.IDs) > 0 {
+		return listByIDs("bd list", query, s.runBDList)
+	}
+	return s.runBDList(query, false)
+}
+
+// runBDList runs `bd list` once. With sendIDs, the command names query.IDs,
+// which must be ids that bdCanSendID accepts, and at least one: bd reads an
+// empty --id as no filter. They go in one flag, because bd 1.3.x keeps only
+// the last of a repeated --id.
+func (s *BdStore) runBDList(query ListQuery, sendIDs bool) ([]Bead, error) {
 	serverQuery, clientFilteredAssignees := bdServerQueryForAssignees(query)
 	limit := serverQuery.Limit
 	if bdListRequiresClientLimit(query, serverQuery, clientFilteredAssignees) {
@@ -2875,6 +2888,9 @@ func (s *BdStore) listViaBDList(query ListQuery) ([]Bead, error) {
 	args = append(args, "--include-infra", "--include-gates")
 	if bdListShouldIncludeTemplates(query) {
 		args = append(args, "--include-templates")
+	}
+	if sendIDs {
+		args = append(args, "--id="+strings.Join(query.IDs, ","))
 	}
 	args = append(args, "--limit", fmt.Sprintf("%d", limit))
 	if serverQuery.ParentID != "" {
@@ -2945,9 +2961,8 @@ func bdListRequiresClientLimit(query, serverQuery ListQuery, clientFilteredAssig
 	if serverQuery.SeekAfter != nil {
 		return true
 	}
-	// IDs is a Go-side-only residual filter (see ListQuery.Matches): bd list
-	// has no --id flag, so a bd-side limit could truncate before the
-	// matching IDs are even fetched.
+	// The ids may be split over several reads (see listByIDs), so only gc can
+	// apply the limit, to all their rows together.
 	if len(serverQuery.IDs) > 0 {
 		return true
 	}
@@ -2990,9 +3005,26 @@ func (s *BdStore) listWispsTier(query ListQuery) ([]Bead, error) {
 }
 
 // listEphemeral reads only ephemeral rows using `bd query "ephemeral=true AND
-// <filters>"`. The installed bd list surface does not expose ephemeral rows, so
-// TierWisps and TierBoth must union this path with bd list results.
+// <filters>"`. A query with IDs asks bd only for those ids. With
+// --include-infra, bd list returns ephemeral rows too; TierWisps and TierBoth
+// still union this path with its results, so that the wisp tier, and the
+// blocked-outcome veto in Ready, don't rest on that flag alone.
 func (s *BdStore) listEphemeral(query ListQuery) ([]Bead, error) {
+	if len(query.IDs) > 0 {
+		return listByIDs("bd query", query, s.runBDEphemeralQuery)
+	}
+	return s.runBDEphemeralQuery(query, false)
+}
+
+// runBDEphemeralQuery runs listEphemeral's `bd query` once. With sendIDs, the
+// expression names query.IDs, which must be ids that bdCanSendID accepts.
+//
+// The ids are joined with AND, although no bead has two ids: bd collects
+// repeated id= clauses into one `id IN (…)` and runs it in SQL. That is a quirk
+// of bd, not logic, read in the source of 1.3.0, 1.3.2, 1.4.0, 1.4.1 and 1.4.2
+// (internal/query/evaluator.go). With OR, those versions read every ephemeral
+// row the other clauses select and filter in memory.
+func (s *BdStore) runBDEphemeralQuery(query ListQuery, sendIDs bool) ([]Bead, error) {
 	serverQuery, clientFilteredAssignees := bdServerQueryForAssignees(query)
 	clauses := []string{"ephemeral=true"}
 	serverFilteredOnly := !clientFilteredAssignees
@@ -3001,6 +3033,11 @@ func (s *BdStore) listEphemeral(query ListQuery) ([]Bead, error) {
 	clauses, serverFilteredOnly = appendBdQueryClause(clauses, serverFilteredOnly, "type", serverQuery.Type)
 	clauses, serverFilteredOnly = appendBdQueryClause(clauses, serverFilteredOnly, "assignee", serverQuery.Assignee)
 	clauses, serverFilteredOnly = appendBdQueryClause(clauses, serverFilteredOnly, "parent", serverQuery.ParentID)
+	if sendIDs {
+		for _, id := range query.IDs {
+			clauses = append(clauses, `id="`+id+`"`)
+		}
+	}
 
 	args := []string{"query", "--json", strings.Join(clauses, " AND ")}
 	if serverQuery.IncludeClosed || serverQuery.Status == "closed" {
