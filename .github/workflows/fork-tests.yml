@@ -1,0 +1,148 @@
+# Owned by the fork kevinklaes/gascity, not by upstream: the Go tests that need
+# more memory than the runners of our own server have. Our server keeps the
+# pull requests and the light checks. It pushes each commit to test here, to a
+# branch forgejo/<name>, and this workflow reports back with a commit status.
+#
+# Only our server pushes such branches, and none of upstream's workflows starts
+# on them. Pull requests on GitHub don't start this workflow, so it never runs
+# somebody else's code with the secrets below.
+name: Fork tests
+
+on:
+  push:
+    branches: ["forgejo/**"]
+
+permissions: {}
+
+# A newer push to the same branch replaces the older run.
+concurrency:
+  group: fork-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  go:
+    name: Build, vet and fast tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    env:
+      # Compiling the cmd/gc test package takes about 9 GB, and the machine has
+      # 16: one test binary at a time, and at most two compiles.
+      GOFLAGS: -p=2
+      LOCAL_TEST_JOBS: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      # libicu-dev and a C++ compiler: cgo builds of go-icu-regex and gozstd.
+      # The rest: tests skip themselves when one of these is missing.
+      - name: Install system packages
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=5 update
+          sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
+            build-essential libicu-dev tmux jq lsof attr openssh-client
+
+      - name: Install dolt and bd at the deps.env pins
+        run: |
+          set -euo pipefail
+          # shellcheck source=/dev/null
+          source deps.env
+          .github/scripts/install-dolt-archive.sh "$DOLT_VERSION"
+          .github/scripts/install-bd-archive.sh "$BD_VERSION"
+
+      # A missing tool would turn into silent skips. Looked up the way
+      # scripts/test-local-parallel starts its jobs: clean env, login shell.
+      - name: Check the tools the tests look for
+        run: |
+          env -i PATH="$PATH" HOME="$HOME" bash -lc '
+            missing=0
+            for tool in go gcc g++ git jq tmux dolt bd lsof flock timeout python3 node getfattr ssh; do
+              if ! command -v "$tool"; then
+                echo "::error::$tool is not on PATH"
+                missing=1
+              fi
+            done
+            exit "$missing"'
+
+      - name: Build
+        run: make build
+
+      - name: Vet
+        run: make vet-go
+
+      # The step gives up before the job does, so that the next one can still
+      # show where it hung.
+      - name: Fast tests
+        timeout-minutes: 70
+        run: |
+          set -euo pipefail
+          logs="$RUNNER_TEMP/fast-logs"
+          mkdir -p "$logs"
+          while sleep 300 >/dev/null 2>&1; do
+            echo "-- $(date -u +%T)"
+            free -m
+            ps -eo pid,etime,stat,rss,comm --sort=-rss | head -n 4 || true
+          done &
+          trap 'kill $!' EXIT
+          make test-fast-parallel EXTRA_TEST_ENV="LOCAL_TEST_LOG_DIR=$logs"
+
+      # The test runner prints at most 40 lines of a failed job. The logs hold
+      # bytes that make grep call them binary, hence -a.
+      - name: Show what failed
+        if: failure()
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          pattern='--- FAIL:|^FAIL|^panic:|^fatal error:|signal: killed|test timed out|harness watchdog'
+          for log in "$RUNNER_TEMP"/fast-logs/*.log; do
+            grep -aqE -e "$pattern" "$log" || continue
+            echo "== $(basename "$log")"
+            grep -a -m 100 -A 12 -nE -e "$pattern" "$log" | cut -c1-500
+          done
+
+  # Tells our server the result for the commit, which has the same id there.
+  # The secrets: FORGEJO_STATUS_URL, the address of the repository in the
+  # server's API, and FORGEJO_STATUS_TOKEN, which may only set a commit status.
+  report:
+    name: Report the result
+    needs: [go]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions: {}
+    steps:
+      - env:
+          URL: ${{ secrets.FORGEJO_STATUS_URL }}
+          TOKEN: ${{ secrets.FORGEJO_STATUS_TOKEN }}
+          SHA: ${{ github.sha }}
+          RESULT: ${{ needs.go.result }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          case "$RESULT" in
+            success) state=success ;;
+            # Replaced by a newer push: that one reports for its own commit.
+            cancelled) echo "cancelled, nothing reported"; exit 0 ;;
+            *) state=failure ;;
+          esac
+          if [ -z "$URL" ] || [ -z "$TOKEN" ]; then
+            echo "::warning::$state isn't reported: the secrets aren't set"
+            exit 0
+          fi
+          jq -n --arg s "$state" --arg u "$RUN" \
+            '{state: $s, context: "GitHub / Build, vet and fast tests", description: $s, target_url: $u}' |
+            curl -fsS --retry 5 --retry-all-errors -K <(printf 'header = "Authorization: token %s"\n' "$TOKEN") \
+              -H 'Content-Type: application/json' --data-binary @- -o /dev/null "$URL/statuses/$SHA"
+          echo "reported $state for $SHA"

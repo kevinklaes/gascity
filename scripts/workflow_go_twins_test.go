@@ -14,6 +14,7 @@ import (
 // workers, and the Bazel graph's bd, dolt and LLVM archives are
 // linux-amd64), so mac-regression.yml keeps the go-test path.
 var goTwinWorkflowExceptions = map[string]string{
+	"fork-tests.yml":     "kevinklaes/gascity: the fork has no Bazel; plain go on ubuntu-latest",
 	"mac-regression.yml": "macOS: no rbe-west workers; native go test on Blacksmith",
 }
 
