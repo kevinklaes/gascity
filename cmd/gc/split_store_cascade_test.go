@@ -12,8 +12,6 @@ import (
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
-	"github.com/gastownhall/gascity/internal/events"
-	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/session"
 )
 
@@ -55,7 +53,7 @@ func TestSplitStoreCascade_DeadRuntimeReleasesTheGatesLegs(t *testing.T) {
 
 			var stderr bytes.Buffer
 			rigs := map[string]beads.Store{"riga": rig, "rigb": suspended}
-			if got := cleanupDeadRuntimeSessionCorpses(cityPath, sessions, rigs, cfg, snapshot, nil, sp, nil, &stderr); got != 1 {
+			if got := cleanupDeadRuntimeSessionCorpses(cityPath, sessions, testSeatWork(cityPath, cfg, sessions, rigs), snapshot, nil, sp, nil, nil, &stderr); got != 1 {
 				t.Fatalf("cleanupDeadRuntimeSessionCorpses() = %d, want 1; stderr=%q", got, stderr.String())
 			}
 
@@ -87,9 +85,8 @@ func TestSplitStoreCascade_DrainFinalizeReleasesTheOwnDrainStep(t *testing.T) {
 					t.Fatal(err)
 				}
 				step := createWork(t, work, "in_progress", seat.ID, map[string]string{beadmeta.StepRefMetadataKey: "mol-do-work.drain", beadmeta.RootBeadIDMetadataKey: root.ID})
-				useSeatWorkPath(t, path, cityPath, cfg, sessions, nil)
-
-				if !closeSessionBeadIfReachableStoreUnassigned(cityPath, cfg, sessions, nil, sessionInfosFromBeads([]beads.Bead{seat})[0], "drained", seatWorkNow, io.Discard, true) {
+				info := sessionInfosFromBeads([]beads.Bead{seat})[0]
+				if !closeSeat(sessions, seatWorkOn(path, cityPath, cfg, sessions, nil, info), info, closeWhy{reason: "drained", gate: closeGated, keep: notOwnDrainStep}, seatWorkNow, io.Discard) {
 					t.Fatal("the drain-finalize close refused over the seat's own drain step")
 				}
 				assertWork(t, work, step.ID, "open", "")
@@ -98,40 +95,25 @@ func TestSplitStoreCascade_DrainFinalizeReleasesTheOwnDrainStep(t *testing.T) {
 	}
 }
 
-// A close inside a tick runs its cascade off the tick's index: on either
-// shape, every store is listed once per status by the index and never again by
-// the cascade, and the work store is never listed per identity. hotfix/1.5.1: main
-// drives this through B1's killed-seat pool-slot close (#7362, not on hotfix);
-// here the close is the drain-finalize close with the tick's index installed,
-// whose cascade releases the seat's own drain step. hotfix's ReleaseWorkBead
-// fences an unrouted release with a live re-read that is itself one status
-// list of the step's leg (liveWorkAssignmentAssigneeMatches), so that one list
-// is expected on top of the index's.
-func TestSplitStoreCascade_CloseInATickReadsOnlyTheTickIndex(t *testing.T) {
+// The pool-slot close's cascade runs inside the tick and reads the tick's
+// index: on either shape, every store is listed once per status by the index
+// and never again by the cascade, and the work store is never listed per
+// identity.
+func TestSplitStoreCascade_PoolSlotCloseReadsOnlyTheTickIndex(t *testing.T) {
 	for _, shape := range workShapes {
 		t.Run(shape, func(t *testing.T) {
-			cityPath := t.TempDir()
-			cfg := &config.City{Workspace: config.Workspace{Name: "kill-town"}, Agents: []config.Agent{persistentWorker()}}
-			sessions := &killRaceStore{Store: beads.NewMemStore()}
-			work := sessions
+			e := newKilledSeatEnv(t, persistentWorker())
+			work, registered := e.store, beads.Store(e.store)
 			if shape == "split" {
 				work = &killRaceStore{Store: beads.NewMemStore()}
+				registered = cachedWorkStore(t, work) // a controller's cached work store
 			}
-			registerWorkShapeWith(t, cityPath, shape, sessions, work)
-			seat := createCanonicalPoolSession(t, sessions, &cfg.Agents[0], seatWorkNow, 1)
-			root, err := work.Create(beads.Bead{Title: "root", Type: "task", Ref: "mol-do-work"})
-			if err != nil {
-				t.Fatal(err)
-			}
-			step := createWork(t, work, "in_progress", seat.ID, map[string]string{beadmeta.StepRefMetadataKey: "mol-do-work.drain", beadmeta.RootBeadIDMetadataKey: root.ID})
+			registerWorkShapeWith(t, e.city, shape, e.store, registered)
+			routed := createWork(t, registered, "open", e.seat.ID, routedClaim())
 
 			// The index reads its legs concurrently.
 			var mu sync.Mutex
-			type legStatus struct {
-				store  *killRaceStore
-				status string
-			}
-			legLists := map[legStatus]int{}
+			legLists := map[*killRaceStore]int{}
 			var perIdentity []beads.ListQuery
 			watch := func(s *killRaceStore) func(beads.ListQuery, []beads.Bead) {
 				return func(q beads.ListQuery, _ []beads.Bead) {
@@ -140,146 +122,30 @@ func TestSplitStoreCascade_CloseInATickReadsOnlyTheTickIndex(t *testing.T) {
 					switch {
 					case q.Assignee != "" || len(q.Assignees) > 0:
 						// The close-time re-read lists the local binding per
-						// identity; the work store never is.
-						if s == work {
+						// identity, and a controller's cached work store never.
+						if s == work && shape == "split" {
 							perIdentity = append(perIdentity, q)
 						}
 					case q.Live && q.TierMode == beads.TierBoth && q.Type == "" && q.Label == "" && len(q.IDs) == 0:
-						legLists[legStatus{s, q.Status}]++
+						legLists[s]++
 					}
 				}
 			}
-			sessions.afterList, work.afterList = watch(sessions), watch(work)
-			useSeatWorkPath(t, "index", cityPath, cfg, sessions, nil)
+			tickAtCityWatching(t, e, claims(routed), func(reconcile func()) {
+				e.store.afterList, work.afterList = watch(e.store), watch(work)
+				defer func() { e.store.afterList, work.afterList = nil, nil }()
+				reconcile()
+			})
 
-			if !closeSessionBeadIfReachableStoreUnassigned(cityPath, cfg, sessions, nil, sessionInfosFromBeads([]beads.Bead{seat})[0], "drained", seatWorkNow, io.Discard, true) {
-				t.Fatal("the drain-finalize close refused over the seat's own drain step")
-			}
-			sessions.afterList, work.afterList = nil, nil
-
-			assertWork(t, work, step.ID, "open", "")
+			assertWork(t, work, routed.ID, "open", "")
+			assertClosedAsKilled(t, e.reload(t, e.seat.ID))
 			if len(perIdentity) != 0 {
-				t.Fatalf("the close listed work per identity %d times (first %+v)", len(perIdentity), perIdentity[0])
+				t.Fatalf("the tick listed work per identity %d times (first %+v)", len(perIdentity), perIdentity[0])
 			}
-			if len(legLists) == 0 {
-				t.Fatal("the index listed no leg; the close did not read through it")
-			}
-			legs := []*killRaceStore{work}
-			if shape == "split" {
-				legs = append(legs, sessions)
-			}
-			for _, leg := range legs {
-				for _, status := range seatWorkStatuses {
-					want := 1
-					if leg == work && status == step.Status {
-						want++ // the release's own fence read of the step
-					}
-					if got := legLists[legStatus{leg, status}]; got != want {
-						t.Fatalf("leg %p was listed %d times for %s, want %d (the index's list, plus the step's release fence)", leg, got, status, want)
-					}
+			for _, n := range legLists {
+				if n != len(seatWorkStatuses) {
+					t.Fatalf("a leg was listed %d times in the tick, want %d (the index's lists only)", n, len(seatWorkStatuses))
 				}
-			}
-		})
-	}
-}
-
-// The startup step's sweeps close through one seat work index, as a tick's
-// session phases do: on either shape, two dead-runtime corpses and a
-// stuck-creating row close on one list of every leg per status, the demand
-// build runs under that index, and the index is gone when the step ends.
-// hotfix/1.5.1: main runs these sweeps as session phases under runTickPhases'
-// install; here startupReconcile installs it, and the stale reap hands its
-// cascade the city path so the cascade finds it.
-func TestSplitStoreCascade_StartupClosesReadOnlyTheStartupIndex(t *testing.T) {
-	for _, shape := range workShapes {
-		t.Run(shape, func(t *testing.T) {
-			cityPath := t.TempDir()
-			old := time.Now().Add(-time.Hour)
-			row := func(id, name string, state session.State) beads.Bead {
-				return beads.Bead{
-					ID: id, Title: "worker", Type: sessionBeadType, Status: "open", Labels: []string{sessionBeadLabel}, CreatedAt: old,
-					Metadata: map[string]string{"session_name": name, "template": "worker", "state": string(state)},
-				}
-			}
-			sessions := &killRaceStore{Store: beads.NewMemStoreFrom(3, []beads.Bead{
-				row("gc-1", "kill-town--worker-1", session.StateActive),
-				row("gc-2", "kill-town--worker-2", session.StateActive),
-				row("gc-3", "kill-town--worker-3", session.StateCreating),
-			}, nil)}
-			work := sessions
-			var routes *storageRoutes
-			if shape == "split" {
-				work = &killRaceStore{Store: beads.NewMemStore()}
-				routes = splitRoutes(sessions)
-			}
-			registerWorkShapeWith(t, cityPath, shape, sessions, work)
-			sp := newDeadRuntimeArtifactProvider()
-			for _, name := range []string{"kill-town--worker-1", "kill-town--worker-2"} {
-				sp.visible[name], sp.dead[name] = true, true
-			}
-			cr := &CityRuntime{
-				cityPath:            cityPath,
-				cityName:            "kill-town",
-				cfg:                 &config.City{},
-				sp:                  sp,
-				standaloneCityStore: work,
-				storageRoutes:       routes,
-				wg:                  fixedWispGC{},
-				rec:                 events.Discard,
-				logPrefix:           "test",
-				stdout:              io.Discard,
-				stderr:              io.Discard,
-			}
-			var built *seatWorkIndex
-			cr.buildFn = func(*config.City, runtime.Provider, beads.Store) DesiredStateResult {
-				built = seatWorkIndexFor(cityPath, sessions)
-				return DesiredStateResult{State: map[string]TemplateParams{}}
-			}
-
-			// The index reads its legs concurrently.
-			var mu sync.Mutex
-			type legStatus struct {
-				store  *killRaceStore
-				status string
-			}
-			legLists := map[legStatus]int{}
-			watch := func(s *killRaceStore) func(beads.ListQuery, []beads.Bead) {
-				return func(q beads.ListQuery, _ []beads.Bead) {
-					if q.Live && q.TierMode == beads.TierBoth && q.Type == "" && q.Label == "" && len(q.IDs) == 0 && q.Assignee == "" && len(q.Assignees) == 0 {
-						mu.Lock()
-						legLists[legStatus{s, q.Status}]++
-						mu.Unlock()
-					}
-				}
-			}
-			sessions.afterList, work.afterList = watch(sessions), watch(work)
-
-			if !cr.startupReconcile(context.Background()) {
-				t.Fatal("the startup step did not complete")
-			}
-			sessions.afterList, work.afterList = nil, nil
-
-			for _, id := range []string{"gc-1", "gc-2", "gc-3"} {
-				if got, _ := sessions.Get(id); got.Status != "closed" {
-					t.Fatalf("row %s status = %q, want closed by the startup sweeps", id, got.Status)
-				}
-			}
-			legs := []*killRaceStore{work}
-			if shape == "split" {
-				legs = append(legs, sessions)
-			}
-			for _, leg := range legs {
-				for _, status := range seatWorkStatuses {
-					if got := legLists[legStatus{leg, status}]; got != 1 {
-						t.Fatalf("leg %p was listed %d times for %s, want 1 (the startup index's list)", leg, got, status)
-					}
-				}
-			}
-			if built == nil {
-				t.Fatal("the demand build ran without the startup index")
-			}
-			if seatWorkIndexFor(cityPath, sessions) != nil {
-				t.Fatal("the startup index outlived the step")
 			}
 		})
 	}
@@ -292,7 +158,7 @@ func TestSplitStoreCascade_StrandedRepairReleasesFromTheIndex(t *testing.T) {
 	env, seat, _, _ := strandedRepairReconcileEnv(t)
 	cityPath := t.TempDir()
 	work := &killRaceStore{Store: beads.NewMemStore()}
-	registerWorkShapeWith(t, cityPath, "split", env.store, work)
+	registerWorkShapeWith(t, cityPath, "split", env.store, cachedWorkStore(t, work)) // a controller's cached work store
 	claim := createWork(t, work, "in_progress", seat.ID, nil)
 	var mu sync.Mutex
 	var perIdentity int
@@ -343,7 +209,7 @@ func TestSplitStoreCascade_LiveClaimVetoReadsABindingClaimWithoutTheWorkStore(t 
 			t.Fatal(err)
 		}
 
-		owns, _, err := sessionOwnsLiveClaim(cityPath, cfg, sessions, nil, sessionInfosFromBeads([]beads.Bead{seat})[0])
+		owns, _, err := sessionOwnsLiveClaim(cityPath, cfg, sessions, testSeatWork(cityPath, cfg, sessions, nil), sessionInfosFromBeads([]beads.Bead{seat})[0])
 		if err != nil || owns == closed {
 			t.Fatalf("closed=%v: sessionOwnsLiveClaim = %v, %v", closed, owns, err)
 		}

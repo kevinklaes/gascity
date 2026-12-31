@@ -62,6 +62,7 @@ type cityStatusSnapshot struct {
 	CityName        string
 	CityPath        string
 	EffectiveAPIURL string
+	APIURL          string // config-derived api_url for --json (cityStatusAPIURL)
 	Controller      ControllerJSON
 	Suspended       bool
 	Beads           *beads.BeadsDiagnostic
@@ -74,7 +75,6 @@ type cityStatusSnapshot struct {
 	Partial           bool
 	PartialErrors     []string
 	Summary           StatusSummaryJSON
-	StoreOutages      []api.StoreOutage
 }
 
 type cityStatusAgentRow struct {
@@ -127,10 +127,14 @@ func cityStatusStorePresent(cityPath string) bool {
 // read the latest gc.store.maintenance.{done,failed} event for the
 // StoreHealth block. Tests replace this with a fake provider; the
 // default opens the city's JSONL event log directly (nil on failure so
-// the block still reports size/row data).
+// the block still reports size/row data, and nil on a worker site,
+// whose log holds only what the box wrote).
 var openStoreHealthEvents = defaultOpenStoreHealthEvents
 
 func defaultOpenStoreHealthEvents(cityPath string, stderr io.Writer) events.Provider {
+	if onWorkerSite(cityPath) {
+		return nil
+	}
 	eventsPath := filepath.Join(cityPath, ".gc", "events.jsonl")
 	providerName := os.Getenv("GC_EVENTS")
 	if providerName == "" {
@@ -176,6 +180,7 @@ func collectCityStatusSnapshotFromStoreSnapshot(
 		Controller:      controllerStatusForCity(cityPath),
 		Suspended:       suspended,
 	}
+	snapshot.APIURL = cityStatusAPIURL(cfg, snapshot.Controller, stderr)
 	snapshot.CityName = loadedCityName(cfg, cityPath)
 	registerStatusProviderACPRoutes(sp, statusSnapshot, snapshot.CityName, cfg)
 	if snapshot.Controller.Running && cityPath != "" {
@@ -461,9 +466,6 @@ func cityStatusJSONFromSnapshot(snapshot cityStatusSnapshot, summary StatusSumma
 	if !snapshot.Controller.Running {
 		signals = append(signals, "controller_not_running")
 	}
-	if len(snapshot.StoreOutages) > 0 {
-		signals = append(signals, "store_silent")
-	}
 	// A running count of zero is a fact about the agents only when the probe
 	// answered for all of them. During partial status the count is zero
 	// because nothing was observed, so no_agents_running reports a live city
@@ -494,6 +496,7 @@ func cityStatusJSONFromSnapshot(snapshot cityStatusSnapshot, summary StatusSumma
 		CityName:          snapshot.CityName,
 		Workspace:         WorkspaceJSON{Name: snapshot.CityName, Path: snapshot.CityPath},
 		CityPath:          snapshot.CityPath,
+		APIURL:            snapshot.APIURL,
 		Controller:        snapshot.Controller,
 		Running:           running,
 		Suspended:         snapshot.Suspended,
@@ -505,7 +508,6 @@ func cityStatusJSONFromSnapshot(snapshot cityStatusSnapshot, summary StatusSumma
 		Agents:            agents,
 		Rigs:              rigs,
 		Summary:           summary,
-		StoreOutages:      snapshot.StoreOutages,
 	}
 }
 
@@ -568,9 +570,6 @@ func agentSummaryLine(running, total int, partial bool) string {
 }
 
 func renderCityStatusText(snapshot cityStatusSnapshot, dops drainOps, stdout io.Writer) {
-	for _, outage := range snapshot.StoreOutages {
-		fmt.Fprintln(stdout, storeOutageLine("", outage)) //nolint:errcheck // best-effort stdout
-	}
 	fmt.Fprintf(stdout, "%s  %s\n", snapshot.CityName, snapshot.CityPath)                //nolint:errcheck // best-effort stdout
 	fmt.Fprintf(stdout, "  Controller: %s\n", controllerStatusLine(snapshot.Controller)) //nolint:errcheck // best-effort stdout
 	if snapshot.EffectiveAPIURL != "" {

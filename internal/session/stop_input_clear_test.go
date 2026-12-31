@@ -18,7 +18,7 @@ func newStopTestSession(t *testing.T, provider string) (*Manager, *runtime.Fake,
 	t.Helper()
 	store := beads.NewMemStore()
 	sp := runtime.NewFake()
-	mgr := NewManagerWithOptions(store, sp)
+	mgr := newTestManager(t, store, sp)
 	info, err := mgr.CreateSession(context.Background(), CreateOptions{Template: "helper", Command: provider, WorkDir: t.TempDir(), Provider: provider, ExtraMeta: map[string]string{"session_origin": "manual"}})
 	if err != nil {
 		t.Fatalf("Create: %v", err)
@@ -130,7 +130,7 @@ func TestSubmitInterruptNowLeavesAttachedClaudeInputAlone(t *testing.T) {
 	mgr, sp, info := newStopTestSession(t, "claude")
 	sp.ClearInputErrors[info.SessionName] = fmt.Errorf("%w: a client is attached", runtime.ErrInputClearSkipped)
 
-	if _, err := mgr.Submit(context.Background(), info.ID, "replace the current turn", BuildResumeCommand(info), runtime.Config{WorkDir: info.WorkDir}, SubmitIntentInterruptNow); err != nil {
+	if _, err := mgr.Submit(context.Background(), testActor(mgr, ActorOperator), info.ID, "replace the current turn", BuildResumeCommand(info), runtime.Config{WorkDir: info.WorkDir}, SubmitIntentInterruptNow); err != nil {
 		t.Fatalf("Submit(interrupt_now): %v", err)
 	}
 	for _, call := range sp.SnapshotCalls() {
@@ -171,7 +171,7 @@ func TestStopTurnDoesNotClearCodexInput(t *testing.T) {
 func TestSubmitInterruptNowClearsWholeClaudeInput(t *testing.T) {
 	mgr, sp, info := newStopTestSession(t, "claude")
 
-	if _, err := mgr.Submit(context.Background(), info.ID, "replace the current turn", BuildResumeCommand(info), runtime.Config{WorkDir: info.WorkDir}, SubmitIntentInterruptNow); err != nil {
+	if _, err := mgr.Submit(context.Background(), testActor(mgr, ActorOperator), info.ID, "replace the current turn", BuildResumeCommand(info), runtime.Config{WorkDir: info.WorkDir}, SubmitIntentInterruptNow); err != nil {
 		t.Fatalf("Submit(interrupt_now): %v", err)
 	}
 

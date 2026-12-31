@@ -13,11 +13,11 @@ schema = 2
 # The builtin-pack-imports doctor check repairs missing entries.
 [imports.core]
 source = "https://github.com/gastownhall/gascity.git//internal/bootstrap/packs/core"
-version = "sha:5618ef7125124542c1765d6cfe50dfcd975b126a"
+version = "sha:567d1e39c4f5382dca477449287c292298d3762c"
 
 [imports.bd]
 source = "https://github.com/gastownhall/gascity.git//examples/bd"
-version = "sha:5618ef7125124542c1765d6cfe50dfcd975b126a"
+version = "sha:567d1e39c4f5382dca477449287c292298d3762c"
 
 [imports.swarm]
 source = "packs/swarm"

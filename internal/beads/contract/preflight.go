@@ -50,17 +50,18 @@ const (
 	PreflightCheckDoltModeSafe PreflightCheckID = "dolt_mode_safe"
 	// PreflightCheckIdentityMatch validates metadata and database project identity.
 	PreflightCheckIdentityMatch PreflightCheckID = "identity_match"
-	// PreflightCheckVersionCompat validates the bd CLI and linked beads library version.
+	// PreflightCheckVersionCompat validates the database schema cursors a city's
+	// bd/dolt actually carries, read directly over SQL, against the schema
+	// ceiling the linked beads library can open. This is the eligibility gate:
+	// FAIL blocks, PASS/WARN do not.
 	PreflightCheckVersionCompat PreflightCheckID = "version_compat"
-	// PreflightCheckBDSeries validates that the bd CLI on PATH is not a newer
-	// release series than the linked beads library. A beads minor (1.4)
-	// changed the store format, so a newer-series bd means the scope must be
-	// served through the bd CLI. See ClassifyBDSeries.
-	PreflightCheckBDSeries PreflightCheckID = "bd_series"
-	// PreflightCheckSchemaCompat validates that the database's own schema
-	// cursors, read over SQL, are not ahead of the linked beads library on
-	// either lane. A behind store is not gated.
-	PreflightCheckSchemaCompat PreflightCheckID = "schema_compat"
+	// PreflightCheckBDVersionHint validates the bd CLI's own semver string
+	// against the linked beads library's semver string. This is informational
+	// only — it never fails and its WARN never degrades the verdict, because
+	// a bd distribution can legitimately carry a semver far from the linked
+	// library's release train while still speaking a schema the linked
+	// library opens without incident (see checkSchemaCompat).
+	PreflightCheckBDVersionHint PreflightCheckID = "bd_version_hint"
 	// PreflightCheckContractShape validates backend-specific metadata field shape.
 	PreflightCheckContractShape PreflightCheckID = "contract_shape"
 )

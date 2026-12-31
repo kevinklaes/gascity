@@ -14,20 +14,17 @@ import (
 // its session name (BEADS_ACTOR), so its close of a bead it holds is refused
 // ("assignee is <bead id>, actor is <session name>; reclaim or use --force"),
 // and workers learn to force every close. When every assigned target is held
-// by one identity of this session, closing under that exact identity is the
+// by this session's own identity, closing under that exact identity is the
 // same principal speaking, and bd's check passes without --force. A bead held
 // by anyone else keeps the session's own actor, so bd still refuses it.
 //
-// The session's own identities are only its session bead id (GC_SESSION_ID)
-// and the actor its bd child runs under. The session name and alias are not:
-// for tmux_alias pools and legacy rows they are a shared chair a successor
-// session takes over (#6324), so a claim recorded under one may be a
-// predecessor's, and closing it still needs --force.
-//
-// getenv reads GC_SESSION_ID; effectiveActor is the BEADS_ACTOR the bd child
-// will actually run under (its command env, which can differ from the process
-// env), so both the identity set and the "already the actor" short-circuit
-// judge what bd sees.
+// The session's own identities are exactly its session bead id (GC_SESSION_ID,
+// unique to this session) and the effective BEADS_ACTOR the bd child runs
+// under. GC_SESSION_NAME and GC_ALIAS are deliberately not: for tmux_alias
+// pools and legacy rows the session name is a shared chair (#6324), so
+// treating it as this session's identity would let a successor close its
+// predecessor's chair-named claim without --force. effectiveActor is the
+// child's command-env BEADS_ACTOR, which can differ from the process env.
 func closeActorForOwnClaim(bdArgs []string, targets map[string]beads.Bead, getenv func(string) string, effectiveActor string) string {
 	ids, isClose := workRecordCloseTargets(bdArgs)
 	if !isClose {
@@ -61,6 +58,17 @@ func closeActorForOwnClaim(bdArgs []string, targets map[string]beads.Bead, geten
 		return ""
 	}
 	return actor
+}
+
+// ownClaimCloseEnv returns the bd child's env for bdArgs: unchanged, or with
+// BEADS_ACTOR set to the claim identity closeActorForOwnClaim chose, judged
+// against the BEADS_ACTOR already in env (what bd would otherwise see).
+func ownClaimCloseEnv(env, bdArgs []string, targets map[string]beads.Bead, getenv func(string) string) []string {
+	actor := closeActorForOwnClaim(bdArgs, targets, getenv, hookClaimEnvValue(env, "BEADS_ACTOR"))
+	if actor == "" {
+		return env
+	}
+	return withEnvValue(env, "BEADS_ACTOR", actor)
 }
 
 // withEnvValue returns env with key set to value, replacing every prior entry.

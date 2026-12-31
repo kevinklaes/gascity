@@ -2,7 +2,6 @@ package api
 
 import (
 	"encoding/json"
-	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -12,6 +11,7 @@ import (
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/beads/beadstest"
 	"github.com/gastownhall/gascity/internal/config"
 	convoycore "github.com/gastownhall/gascity/internal/convoy"
 )
@@ -132,7 +132,7 @@ func TestSlingDefaultFormulaCooksWorkflowWhereTheTargetsWorkersLook(t *testing.T
 	if inputConvoyID == "" {
 		t.Fatalf("workflow root %s has no gc.input_convoy_id; metadata = %v", root.ID, root.Metadata)
 	}
-	members, err := convoycore.Members(rigStore, inputConvoyID, true)
+	members, err := convoycore.MembersIn(convoycore.MemberClasses{Convoy: beadstest.Work(rigStore)}, inputConvoyID, true)
 	if err != nil {
 		t.Fatalf("Members(%s): %v", inputConvoyID, err)
 	}
@@ -273,24 +273,21 @@ func TestSlingConvoyRoutesEachChildLikeCLI(t *testing.T) {
 	}
 }
 
-// routeFailingStore fails the gc.routed_to write for the listed beads, the
-// way a store fault on a convoy child surfaces through the built-in router.
-type routeFailingStore struct {
-	beads.Store
-	failIDs map[string]bool
-}
-
-func (s routeFailingStore) SetMetadata(id, key, value string) error {
-	if s.failIDs[id] && key == beadmeta.RoutedToMetadataKey {
-		return errors.New("injected route failure")
+// TestSlingOnFormulaAttachesEachConvoyChildLikeCLI pins `--on` over the API:
+// POST /sling {formula, attached_bead_id: <convoy>} attaches a v1 formula to
+// every open tracked child, as `gc sling <target> <convoy> --on <formula>`
+// does, and leaves the container bare. The batch it reports is what tells a
+// remote CLI that the server expanded the convoy; an older server attached the
+// wisp to the container and reported no batch.
+func TestSlingOnFormulaAttachesEachConvoyChildLikeCLI(t *testing.T) {
+	h, state := newSlingTestServer(t)
+	formulaDir := t.TempDir()
+	state.cfg.FormulaLayers.City = []string{formulaDir}
+	v1Formula := "formula = \"code-review\"\nversion = 1\n\n[[steps]]\nid = \"review\"\ntitle = \"Review\"\n"
+	if err := os.WriteFile(filepath.Join(formulaDir, "code-review.toml"), []byte(v1Formula), 0o644); err != nil {
+		t.Fatal(err)
 	}
-	return s.Store.SetMetadata(id, key, value)
-}
-
-// newTwoChildConvoy creates an open convoy tracking two open task children in
-// the myrig store.
-func newTwoChildConvoy(t *testing.T, store beads.Store) (beads.Bead, []beads.Bead) {
-	t.Helper()
+	store := state.stores["myrig"]
 	convoy, err := store.Create(beads.Bead{Title: "batch", Type: "convoy"})
 	if err != nil {
 		t.Fatal(err)
@@ -306,55 +303,43 @@ func newTwoChildConvoy(t *testing.T, store beads.Store) (beads.Bead, []beads.Bea
 		}
 		children = append(children, child)
 	}
-	return convoy, children
-}
 
-// TestSlingConvoyPartialFailureReturnsBatchResult pins the partial-convoy
-// contract: when some children route and others fail, the routed children are
-// already committed, so POST /sling must report the per-child outcome the way
-// `gc sling` prints it, instead of a bare 400 that hides what was routed and
-// makes a blind client retry look like nothing happened.
-func TestSlingConvoyPartialFailureReturnsBatchResult(t *testing.T) {
-	h, state := newSlingTestServer(t)
-	store := state.stores["myrig"]
-	convoy, children := newTwoChildConvoy(t, store)
-	state.stores["myrig"] = routeFailingStore{Store: store, failIDs: map[string]bool{children[1].ID: true}}
-
-	rec, resp := postSlingJSON(t, h, state, `{"target":"myrig/worker","bead":"`+convoy.ID+`"}`)
+	rec, resp := postSlingJSON(t, h, state, `{"target":"myrig/worker","formula":"code-review","attached_bead_id":"`+convoy.ID+`"}`)
 	if rec.Code != http.StatusOK {
-		t.Fatalf("status = %d, want 200 with the partial batch result; body = %s", rec.Code, rec.Body.String())
+		t.Fatalf("status = %d, want 200; body = %s", rec.Code, rec.Body.String())
 	}
-	if resp.Status != SlingStatusPartial {
-		t.Fatalf("status field = %q, want %q", resp.Status, SlingStatusPartial)
+	molecules := map[string]bool{}
+	for _, child := range children {
+		got, err := store.Get(child.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		molecule := got.Metadata[beadmeta.MoleculeIDMetadataKey]
+		if molecule == "" {
+			t.Fatalf("child %s has no molecule_id, want the formula attached to it", child.ID)
+		}
+		molecules[molecule] = true
+		if got.Metadata[beadmeta.RoutedToMetadataKey] != "myrig/worker" {
+			t.Fatalf("child %s gc.routed_to = %q, want myrig/worker", child.ID, got.Metadata[beadmeta.RoutedToMetadataKey])
+		}
 	}
-	if resp.Batch == nil || resp.Batch.Total != 2 || resp.Batch.Routed != 1 || resp.Batch.Failed != 1 {
-		t.Fatalf("batch = %+v, want 1 routed and 1 failed of 2", resp.Batch)
+	if len(molecules) != len(children) {
+		t.Fatalf("children share molecules %v, want one wisp per child", molecules)
 	}
-	if len(resp.Batch.Failures) != 1 || resp.Batch.Failures[0].BeadID != children[1].ID || !strings.Contains(resp.Batch.Failures[0].Reason, "injected route failure") {
-		t.Fatalf("batch failures = %+v, want %s with its route error", resp.Batch.Failures, children[1].ID)
-	}
-	got, err := store.Get(children[0].ID)
+	gotConvoy, err := store.Get(convoy.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Metadata[beadmeta.RoutedToMetadataKey] != "myrig/worker" {
-		t.Fatalf("child %s gc.routed_to = %q, want myrig/worker (routed before the sibling failed)", children[0].ID, got.Metadata[beadmeta.RoutedToMetadataKey])
+	if v := gotConvoy.Metadata[beadmeta.MoleculeIDMetadataKey]; v != "" {
+		t.Fatalf("convoy container molecule_id = %q, want no wisp on the container", v)
 	}
-}
-
-// TestSlingConvoyWhollyFailedStaysAnError pins that a convoy where every
-// attempted child failed routed nothing, so it stays an error response.
-func TestSlingConvoyWhollyFailedStaysAnError(t *testing.T) {
-	h, state := newSlingTestServer(t)
-	store := state.stores["myrig"]
-	convoy, children := newTwoChildConvoy(t, store)
-	state.stores["myrig"] = routeFailingStore{Store: store, failIDs: map[string]bool{children[0].ID: true, children[1].ID: true}}
-
-	rec, _ := postSlingJSON(t, h, state, `{"target":"myrig/worker","bead":"`+convoy.ID+`"}`)
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("status = %d, want 400 when no child routed; body = %s", rec.Code, rec.Body.String())
+	if v := gotConvoy.Metadata[beadmeta.RoutedToMetadataKey]; v != "" {
+		t.Fatalf("convoy container gc.routed_to = %q, want it left unrouted", v)
 	}
-	if !strings.Contains(rec.Body.String(), "2/2 children failed") {
-		t.Fatalf("body = %s, want the per-child failure summary", rec.Body.String())
+	if resp.Mode != "attached" || resp.Formula != "code-review" || resp.AttachedBeadID != convoy.ID {
+		t.Fatalf("response = %+v, want code-review attached on %s", resp, convoy.ID)
+	}
+	if resp.Batch == nil || resp.Batch.Routed != 2 || resp.Batch.Total != 2 || resp.Batch.ContainerType != "convoy" {
+		t.Fatalf("batch = %+v, want convoy with 2 of 2 routed", resp.Batch)
 	}
 }

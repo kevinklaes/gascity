@@ -14,7 +14,6 @@ import (
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/session"
 	"github.com/gastownhall/gascity/internal/sessionlog"
-	"github.com/gastownhall/gascity/internal/worker"
 )
 
 // controlDispatcherAgent is the SDK's control dispatcher as the core pack
@@ -200,7 +199,7 @@ func TestSessionModelContextSkipsControlDispatcher(t *testing.T) {
 				WorkDir:     workDir,
 			}
 			resp := sessionToResponse(info, state.cfg)
-			srv.enrichSessionResponse(&resp, info, state.cfg, sessionResponseCapabilityHandle{state: worker.State{Phase: worker.PhaseReady}}, false, false, true, 0)
+			srv.enrichSessionResponse(&resp, info, state.cfg, sessionResponseCapabilityHandle{}, false, newTestActiveWorkLookup(t), true, 0)
 			if !resp.Running {
 				t.Fatalf("running = false, want true: runtime session %s is live", tt.sessionName)
 			}

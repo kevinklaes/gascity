@@ -2,6 +2,7 @@ package api
 
 import (
 	"fmt"
+	"log"
 	"strings"
 
 	"github.com/gastownhall/gascity/internal/config"
@@ -15,6 +16,28 @@ type agentCreateContext struct {
 	ExplicitName string
 	Identity     string
 	WorkDir      string
+}
+
+// agentTemplateLaunchCommand returns the command a deferred agent-session
+// create persists as its template baseline. It shares the controller's
+// template composition (config.BuildProviderTemplateLaunchCommand), so the
+// async-start drift check does not mistake it for config drift (#7453).
+// Explicit per-session options stay out of it; they live in
+// template_overrides. An option default the provider cannot render is omitted
+// and logged rather than failing the create, as the controller does.
+func (s *Server) agentTemplateLaunchCommand(agentCfg config.Agent, resolved *config.ResolvedProvider, transport string) (string, error) {
+	cfg := s.state.Config()
+	if cfg == nil {
+		return "", fmt.Errorf("no city config loaded")
+	}
+	launch, err := config.BuildProviderTemplateLaunchCommand(s.state.CityPath(), resolved, transport, config.ResolveInstallHooks(&agentCfg, &cfg.Workspace), cfg.Providers)
+	if err != nil {
+		return "", err
+	}
+	for _, pin := range resolved.UnhonoredOptionPins() {
+		log.Printf("api: session create: %s", config.FormatUnhonoredOptionPin(agentCfg.QualifiedName(), resolved.Name, pin))
+	}
+	return launch.Command, nil
 }
 
 func agentSessionCreateMetadata(metadata map[string]string, identity string) map[string]string {
@@ -39,12 +62,12 @@ func demandOnlySingletonCreateRefusal(cfg *config.City, agentCfg config.Agent) s
 }
 
 // demandOnlySingletonWakeRefusal returns the message refusing an explicit wake
-// of info, or "" when the wake may proceed. info is the session as it was
-// before the wake. The wake is recorded first (holds and quarantine cleared),
-// exactly as `gc session wake` does, but a demand-only singleton's pool session
-// that is not running is started by the reconciler only from pool demand, so
-// reporting success would be false (#6858, SESSION-RECON-019). The
-// classification is shared with the CLI (session.DemandOnlySingletonWakeRefused).
+// of info, or "" when the wake may proceed. The wake is recorded first (holds
+// and quarantine are cleared, as `gc session wake` does), but a demand-only
+// singleton's pool session that is not running will not start from it: the
+// reconciler starts it only from pool demand (#6858, SESSION-RECON-019). The
+// classification is shared with `gc session wake`
+// (session.DemandOnlySingletonWakeRefused).
 func demandOnlySingletonWakeRefusal(cfg *config.City, info session.Info) string {
 	agentCfg, ok := findAgentByQualifiedTemplate(cfg, info.Template)
 	if !ok || !session.DemandOnlySingletonWakeRefused(cfg, &agentCfg, info) {

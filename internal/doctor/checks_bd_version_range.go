@@ -41,7 +41,9 @@ func NewBDVersionRangeCheck(read func() (BDVersionRangeReport, error)) *BDVersio
 // Name returns the check identifier.
 func (c *BDVersionRangeCheck) Name() string { return "bd-version-range" }
 
-// Run classifies the bd version verdict.
+// Run classifies the bd version verdict. Only an out-of-range bd without the
+// guard override is an error: a version that cannot be read or parsed is a
+// warning, because the range was not checked.
 func (c *BDVersionRangeCheck) Run(_ *CheckContext) *CheckResult {
 	r := &CheckResult{Name: c.Name()}
 	rep, err := c.read()
@@ -60,9 +62,6 @@ func (c *BDVersionRangeCheck) Run(_ *CheckContext) *CheckResult {
 		r.Status = StatusError
 		r.Message = rep.Message
 		r.FixHint = rep.FixHint
-	case rep.Series == "1.4":
-		r.Status = StatusOK
-		r.Message = fmt.Sprintf("bd %s (supported; uses the bd CLI for all stores)", rep.Version)
 	default:
 		r.Status = StatusOK
 		r.Message = fmt.Sprintf("bd %s (supported)", rep.Version)

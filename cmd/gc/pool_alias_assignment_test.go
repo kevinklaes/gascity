@@ -82,7 +82,7 @@ func TestNamepoolAliasClaimKeepsSeatAwake(t *testing.T) {
 	if !got.ShouldWake || got.Reason != "assigned-work" {
 		t.Fatalf("namepool seat holding alias-form work: decision = %+v, want awake for assigned-work", got)
 	}
-	if !got.HasAssignedWork || got.AssignedWorkBeadID != "wb-1" {
+	if !got.HasAssignedWork || !got.AssignedWorkClaimed || got.AssignedWorkBeadID != "wb-1" {
 		t.Fatalf("namepool seat holding alias-form work: decision = %+v, want claimed wb-1", got)
 	}
 	if other := result["polecat-ga-nux"]; other.ShouldWake || other.HasAssignedWork {
@@ -106,14 +106,14 @@ func TestNamepoolAliasClaimBlocksDrainAndReuse(t *testing.T) {
 
 	store := beads.NewMemStore()
 	mustCreateInProgressWork(t, store, "rig/furiosa")
-	has, err := sessionHasOpenAssignedWorkForConfigInfo("", cfg, store, nil, info)
+	has, err := sessionHasOpenAssignedWorkForConfigInfo(testSeatWork("", cfg, store, nil), info)
 	if err != nil {
 		t.Fatalf("sessionHasOpenAssignedWorkForConfigInfo: %v", err)
 	}
 	if !has {
 		t.Fatal("drain guard missed alias-form work held by a namepool seat")
 	}
-	closeGate, err := sessionHasOpenAssignedWorkForReachableStoreForCloseGate("", cfg, store, nil, info)
+	closeGate, err := sessionHasOpenAssignedWorkForReachableStoreForCloseGate(testSeatWork("", cfg, store, nil), info)
 	if err != nil {
 		t.Fatalf("sessionHasOpenAssignedWorkForReachableStoreForCloseGate: %v", err)
 	}

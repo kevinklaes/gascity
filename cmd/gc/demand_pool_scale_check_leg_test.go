@@ -1,16 +1,15 @@
 package main
 
 import (
-	"bytes"
+	"io"
 	"path/filepath"
-	"strings"
+	"slices"
 	"testing"
-	"time"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
-	"github.com/gastownhall/gascity/internal/runtime"
+	"github.com/gastownhall/gascity/internal/readywork"
 )
 
 // The POOL-DEMAND half of reader agreement (#6019).
@@ -23,56 +22,14 @@ import (
 // (`gc ready` federates Plan(RoutedWork)) and counted by nobody, so a pool whose
 // queue was work-class never demand-spawned.
 
-// poolDemandResult is what one desired-state build reports about default
-// pool demand: the counts and the pool / named partial templates.
-type poolDemandResult struct {
-	counts        map[string]int
-	poolPartials  map[string]bool
-	namedPartials map[string]bool
-	stderr        string
-}
-
-// poolDemandForStore runs the controller's desired-state build with leading as
-// the store it is handed (the sessions-class store) and reports its demand.
-func poolDemandForStore(t *testing.T, cityName, cityPath string, cfg *config.City, leading beads.Store, rigs map[string]beads.Store) poolDemandResult {
+// poolDemandForEnv builds the default scale-check targets exactly as the
+// controller's agent loop does (leading = the sessions-class store) and counts
+// them the way the demand pass does.
+func poolDemandForEnv(t *testing.T, e legAgreementEnv) (demandTargets, map[string]int, map[string]scaleCheckDemand, map[string]bool, []error) {
 	t.Helper()
-	snapshot, err := loadSessionBeadSnapshot(leading)
-	if err != nil {
-		t.Fatalf("load session snapshot: %v", err)
-	}
-	var stderr bytes.Buffer
-	res := buildDesiredStateWithSessionBeads(cityName, cityPath, time.Now().UTC(), cfg, runtime.NewFake(), leading, rigs, snapshot, nil, &stderr)
-	return poolDemandResult{
-		counts:        res.ScaleCheckCounts,
-		poolPartials:  res.PoolScaleCheckPartialTemplates,
-		namedPartials: res.NamedScaleCheckPartialTemplates,
-		stderr:        stderr.String(),
-	}
-}
-
-func poolDemandForEnv(t *testing.T, e legAgreementEnv) poolDemandResult {
-	t.Helper()
-	return poolDemandForStore(t, e.cityName, e.cityPath, e.cfg, e.leading(), e.rigs)
-}
-
-// cityLegDemand counts template's default demand over the city legs in the
-// order the agent loop builds them (routedWorkCityDemandLegs), exposing the
-// per-bead detail the desired-state result does not carry.
-func cityLegDemand(t *testing.T, e legAgreementEnv, template string) (map[string]int, map[string]scaleCheckDemand) {
-	t.Helper()
-	legs, err := routedWorkCityDemandLegs(e.cityPath, e.cfg, e.leading(), e.rigs, nil)
-	if err != nil {
-		t.Fatalf("routedWorkCityDemandLegs: %v", err)
-	}
-	var targets []defaultScaleCheckTarget
-	for _, leg := range legs {
-		targets = append(targets, defaultScaleCheckTarget{template: template, store: leg.store, storeKey: "city"})
-	}
-	counts, demand, _, errs := defaultScaleCheckCountsAndDemand(e.cfg, targets, newReadyDemandCache())
-	if len(errs) != 0 {
-		t.Fatalf("city-leg demand errors: %v", errs)
-	}
-	return counts, demand
+	targets := buildDemandTargets(e.cityName, e.cityPath, e.cfg, e.leading(), e.rigs, nil, nil, controllerQueryRuntimeEnv, io.Discard)
+	counts, demand, partials, errs := defaultScaleCheckCountsAndDemand(e.cfg, targets.defaultScaleTargets, newReadyDemandCache())
+	return targets, counts, demand, partials, errs
 }
 
 func seedRoutedWork(t *testing.T, store beads.Store, target, title string) beads.Bead {
@@ -93,20 +50,31 @@ func seedRoutedWork(t *testing.T, store beads.Store, target, title string) beads
 // claim reader's legs.
 func claimableRoutedIDs(t *testing.T, e legAgreementEnv, target string) map[string]bool {
 	t.Helper()
+	out := map[string]bool{}
+	for _, id := range claimOrderedRoutedIDs(t, e, target) {
+		out[id] = true
+	}
+	return out
+}
+
+// claimOrderedRoutedIDs is the order a seat for target is served routed work:
+// `gc ready` over the claim reader's legs, merged in the canonical ready order.
+func claimOrderedRoutedIDs(t *testing.T, e legAgreementEnv, target string) []string {
+	t.Helper()
 	legs, err := readyFederationLegsOverBinding(e.cityName, e.work, e.rigs, e.binding)
 	if err != nil {
 		t.Fatalf("readyFederationLegsOverBinding: %v", err)
 	}
-	rows, err := readyBeadsForOpts(legs, readyOpts{
-		unassigned:     true,
-		metadataFields: []string{beadmeta.RoutedToMetadataKey + "=" + target},
+	rows, err := readywork.Read(legs, readywork.Query{
+		Unassigned:     true,
+		MetadataFields: []string{beadmeta.RoutedToMetadataKey + "=" + target},
 	})
 	if err != nil {
 		t.Fatalf("gc ready over the claim legs: %v", err)
 	}
-	out := map[string]bool{}
+	out := make([]string, 0, len(rows))
 	for _, row := range rows {
-		out[row.ID] = true
+		out = append(out, row.ID)
 	}
 	return out
 }
@@ -119,16 +87,24 @@ func assertPoolDemandMatchesClaim(t *testing.T, e legAgreementEnv, template stri
 			t.Fatalf("fixture: seeded routed bead %s is not claimable; the claim reader does not see it", b.ID)
 		}
 	}
-	got := poolDemandForEnv(t, e)
-	if len(got.poolPartials) != 0 {
-		t.Fatalf("pool demand probe partial templates: %v (stderr %s)", got.poolPartials, got.stderr)
+	_, counts, demand, partials, errs := poolDemandForEnv(t, e)
+	if len(errs) != 0 {
+		t.Fatalf("pool demand probe errors: %v", errs)
 	}
-	counts := got.counts
-	if n, want := counts[template], len(claimable); n != want {
-		for _, b := range seeded {
-			t.Logf("seeded %s (%q)", b.ID, b.Title)
+	if len(partials) != 0 {
+		t.Fatalf("pool demand probe partial templates: %v", partials)
+	}
+	counted := map[string]bool{}
+	for _, id := range demand[template].WorkBeadIDs {
+		counted[id] = true
+	}
+	for _, b := range seeded {
+		if !counted[b.ID] {
+			t.Errorf("routed bead %s (%q) is CLAIMABLE but uncounted: the pool demand probe does not read the leg it lives in, so no seat is ever spawned to take it", b.ID, b.Title)
 		}
-		t.Fatalf("pool demand counted %d of %d claimable routed rows for %s: a claimable bead the probe does not count is never spawned for", n, want, template)
+	}
+	if got, want := counts[template], len(claimable); got != want {
+		t.Fatalf("pool demand counted %d of %d claimable routed rows for %s", got, want, template)
 	}
 }
 
@@ -174,11 +150,11 @@ func TestPoolScaleCheckCoResidentRowCountsOnceFirstLegWins(t *testing.T) {
 		}
 	}
 
-	if got := poolDemandForEnv(t, e); got.counts["worker"] != 1 {
-		t.Fatalf("co-resident row counted %d times, want 1", got.counts["worker"])
-	}
 	for i := 0; i < 20; i++ { // group iteration must not be map-order dependent
-		counts, demand := cityLegDemand(t, e, "worker")
+		_, counts, demand, _, errs := poolDemandForEnv(t, e)
+		if len(errs) != 0 {
+			t.Fatalf("errors: %v", errs)
+		}
 		if counts["worker"] != 1 {
 			t.Fatalf("co-resident row counted %d times, want 1", counts["worker"])
 		}
@@ -194,9 +170,12 @@ func TestPoolScaleCheckSingleStoreCityKeepsOneTarget(t *testing.T) {
 	e := newLegAgreementEnv(t, false)
 	e.cfg.Agents = []config.Agent{{Name: "worker", StartCommand: "true", MaxActiveSessions: intPtr(5)}}
 	seeded := []beads.Bead{seedRoutedWork(t, e.work, "worker", "work row")}
-	legs, err := routedWorkCityDemandLegs(e.cityPath, e.cfg, e.leading(), e.rigs, nil)
-	if err != nil || legs != nil {
-		t.Fatalf("single-store city resolved extra city legs %+v (err %v); want none, so its one target is unchanged", legs, err)
+	targets, _, _, _, _ := poolDemandForEnv(t, e)
+	if len(targets.defaultScaleTargets) != 1 {
+		t.Fatalf("single-store city got %d default targets, want 1: %+v", len(targets.defaultScaleTargets), targets.defaultScaleTargets)
+	}
+	if tg := targets.defaultScaleTargets[0]; tg.store != e.work || tg.storeKey != "city" {
+		t.Fatalf("single-store target = %+v, want the city store under key city", tg)
 	}
 	assertPoolDemandMatchesClaim(t, e, "worker", seeded)
 }
@@ -238,15 +217,16 @@ func TestPoolScaleCheckDarkCityLegMarksPartial(t *testing.T) {
 			e.cfg.NamedSessions = []config.NamedSession{{Template: "helper", Mode: "on_demand"}}
 			seedRoutedWork(t, readable, "worker", "readable row")
 
-			got := poolDemandForEnv(t, e)
-			if !got.poolPartials["worker"] {
-				t.Fatalf("pool partials=%v, want worker partial (stderr %s)", got.poolPartials, got.stderr)
+			targets, counts, _, partials, errs := poolDemandForEnv(t, e)
+			if len(errs) == 0 || !partials["worker"] {
+				t.Fatalf("errs=%v partials=%v, want an error and worker partial", errs, partials)
 			}
-			if got.counts["worker"] != 1 {
-				t.Fatalf("readable row counted %d, want 1 (the readable leg still counts)", got.counts["worker"])
+			if counts["worker"] != 1 {
+				t.Fatalf("readable row counted %d, want 1 (the readable leg still counts)", counts["worker"])
 			}
-			if !got.namedPartials["helper"] {
-				t.Fatalf("named partials=%v, want helper partial", got.namedPartials)
+			_, namedPartials, namedErrs := defaultNamedSessionDemand(targets.defaultNamedScaleTargets, e.cfg, e.cityPath, newReadyDemandCache())
+			if len(namedErrs) == 0 || !namedPartials["helper"] {
+				t.Fatalf("named errs=%v partials=%v, want helper partial", namedErrs, namedPartials)
 			}
 		})
 	}
@@ -269,12 +249,13 @@ func TestPoolScaleCheckRefusedCityIsPartialNotSilent(t *testing.T) {
 	store := beads.NewMemStore()
 	seedRoutedWork(t, store, "worker", "leading row")
 
-	got := poolDemandForStore(t, cfg.Workspace.Name, cityPath, cfg, store, nil)
-	if !got.poolPartials["worker"] || !strings.Contains(got.stderr, "resolving routed-work city legs") {
-		t.Fatalf("refused city: partials=%v stderr=%q, want worker partial and the plan error reported", got.poolPartials, got.stderr)
+	targets := buildDemandTargets(cfg.Workspace.Name, cityPath, cfg, store, nil, nil, nil, controllerQueryRuntimeEnv, io.Discard)
+	counts, _, partials, errs := defaultScaleCheckCountsAndDemand(cfg, targets.defaultScaleTargets, newReadyDemandCache())
+	if len(errs) == 0 || !partials["worker"] {
+		t.Fatalf("refused city: errs=%v partials=%v, want the plan error and worker partial", errs, partials)
 	}
-	if got.counts["worker"] != 1 {
-		t.Fatalf("leading row counted %d, want 1 (the leading handle is still read)", got.counts["worker"])
+	if counts["worker"] != 1 {
+		t.Fatalf("leading row counted %d, want 1 (the leading handle is still read)", counts["worker"])
 	}
 }
 
@@ -313,15 +294,98 @@ func TestPoolScaleCheckRetainedFrozenCopyCountsFirstLegWins(t *testing.T) {
 		t.Fatalf("close binding copy: %v", err)
 	}
 
-	got := poolDemandForEnv(t, e)
-	if len(got.poolPartials) != 0 || got.counts["worker"] != 1 {
-		t.Fatalf("relic: counted %d partials=%v, want 1 and none", got.counts["worker"], got.poolPartials)
+	_, counts, demand, partials, errs := poolDemandForEnv(t, e)
+	if len(errs) != 0 || len(partials) != 0 {
+		t.Fatalf("errs=%v partials=%v", errs, partials)
 	}
-	counts, demand := cityLegDemand(t, e, "worker")
 	if counts["worker"] != 1 || demand["worker"].WorkBeadIDs[0] != "gc-relic-1" {
 		t.Fatalf("relic: counted %d (%v), want 1 — the ledger's open frozen copy, first leg wins", counts["worker"], demand["worker"].WorkBeadIDs)
 	}
 	if claimable := claimableRoutedIDs(t, e, "worker"); !claimable["gc-relic-1"] || len(claimable) != 1 {
 		t.Fatalf("claim reader served %v; the probe must agree with it on the relic (both serve the frozen copy until #7074 clears it)", claimable)
+	}
+}
+
+func seedRoutedWorkAtPriority(t *testing.T, store beads.Store, target, title string, priority int) beads.Bead {
+	t.Helper()
+	b, err := store.Create(beads.Bead{
+		Title:    title,
+		Type:     "task",
+		Status:   "open",
+		Priority: &priority,
+		Metadata: map[string]string{beadmeta.RoutedToMetadataKey: target},
+	})
+	if err != nil {
+		t.Fatalf("seed routed work: %v", err)
+	}
+	return b
+}
+
+// assertPoolDemandOrderMatchesClaim checks that pool demand names routed work
+// in the order the claim reader serves it. New seats are placed for the first
+// demand ids, and a seat's claim window is the head of the claim order, so a
+// demand list in leg order places seats for beads their windows serve last.
+func assertPoolDemandOrderMatchesClaim(t *testing.T, e legAgreementEnv, template string, want []string) {
+	t.Helper()
+	claimOrder := claimOrderedRoutedIDs(t, e, template)
+	if !slices.Equal(claimOrder, want) {
+		t.Fatalf("fixture: claim order = %v, want %v", claimOrder, want)
+	}
+	_, _, demand, _, errs := poolDemandForEnv(t, e)
+	if len(errs) != 0 {
+		t.Fatalf("pool demand probe errors: %v", errs)
+	}
+	if got := demand[template].WorkBeadIDs; !slices.Equal(got, claimOrder) {
+		t.Fatalf("pool demand order = %v, claim order = %v", got, claimOrder)
+	}
+}
+
+func TestPoolScaleCheckDemandOrderMatchesClaimOrderAcrossLegs(t *testing.T) {
+	e := newLegAgreementEnv(t, true)
+	e.cfg.Agents = []config.Agent{{Name: "worker", StartCommand: "true", MaxActiveSessions: intPtr(5)}}
+	ledger := seedRoutedWorkAtPriority(t, e.work, "worker", "work-ledger P2", 2)
+	binding := seedRoutedWorkAtPriority(t, e.binding, "worker", "binding P1", 1)
+	assertPoolDemandOrderMatchesClaim(t, e, "worker", []string{binding.ID, ledger.ID})
+}
+
+func TestRigPoolScaleCheckDemandOrderMatchesClaimOrderAcrossLegs(t *testing.T) {
+	e := newLegAgreementEnv(t, true, "alpha")
+	e.cfg.Agents = []config.Agent{{Name: "worker", Dir: "alpha", StartCommand: "true", MaxActiveSessions: intPtr(5)}}
+	rig := seedRoutedWorkAtPriority(t, e.rigs["alpha"], "alpha/worker", "rig P3", 3)
+	ledger := seedRoutedWorkAtPriority(t, e.work, "alpha/worker", "work-ledger P2", 2)
+	binding := seedRoutedWorkAtPriority(t, e.binding, "alpha/worker", "binding P1", 1)
+	assertPoolDemandOrderMatchesClaim(t, e, "alpha/worker", []string{binding.ID, ledger.ID, rig.ID})
+}
+
+// With one seat to place, the controller places it for the bead the claim
+// window serves first, and carries that bead's own store reference.
+func TestPoolDemandPlacesTheOnlySeatForTheClaimWindowHead(t *testing.T) {
+	e := newLegAgreementEnv(t, true)
+	e.cfg.Agents = []config.Agent{{Name: "worker", StartCommand: "true", MaxActiveSessions: intPtr(1)}}
+	seedRoutedWorkAtPriority(t, e.work, "worker", "work-ledger P2", 2)
+	binding := seedRoutedWorkAtPriority(t, e.binding, "worker", "binding P1", 1)
+	claimOrder := claimOrderedRoutedIDs(t, e, "worker")
+	if len(claimOrder) == 0 || claimOrder[0] != binding.ID {
+		t.Fatalf("fixture: claim order = %v, want %s first", claimOrder, binding.ID)
+	}
+	_, counts, demand, _, errs := poolDemandForEnv(t, e)
+	if len(errs) != 0 {
+		t.Fatalf("pool demand probe errors: %v", errs)
+	}
+	states := ComputePoolDesiredStatesWithDemandTraced(e.cfg, nil, nil, counts, demand, nil)
+	var requests []SessionRequest
+	for _, state := range states {
+		if state.Template == "worker" {
+			requests = state.Requests
+		}
+	}
+	if len(requests) != 1 {
+		t.Fatalf("requests for worker = %+v, want exactly one seat", requests)
+	}
+	if got := requests[0].WorkBeadID; got != binding.ID {
+		t.Fatalf("the only seat is placed for %s, want the claim window head %s", got, binding.ID)
+	}
+	if got, want := requests[0].WorkStoreRef, demand["worker"].StoreRefs[binding.ID]; got == "" || got != want {
+		t.Fatalf("seat store ref = %q, want the binding row's own store ref %q", got, want)
 	}
 }

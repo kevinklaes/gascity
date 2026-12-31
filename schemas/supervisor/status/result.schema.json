@@ -31,43 +31,9 @@
         "type": "string"
       }
     },
-    "store_outages": {
-      "type": "array",
-      "description": "Stores that bd has stopped answering for, in any city.",
-      "items": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": [
-          "city",
-          "store",
-          "path",
-          "since",
-          "last_error"
-        ],
-        "properties": {
-          "city": {
-            "type": "string",
-            "description": "Name of the city."
-          },
-          "store": {
-            "type": "string",
-            "description": "Name of the rig, or city for the city's own store."
-          },
-          "path": {
-            "type": "string",
-            "description": "The store's folder."
-          },
-          "since": {
-            "type": "string",
-            "format": "date-time",
-            "description": "Start of the first call without an answer."
-          },
-          "last_error": {
-            "type": "string",
-            "description": "One line about the last call without an answer."
-          }
-        }
-      }
+    "api_url": {
+      "type": "string",
+      "description": "Base URL of the supervisor HTTP API, derived from supervisor.toml (bind and port) the way the CLI resolves it, whether or not the supervisor is running. Absent, with a warning on stderr, when supervisor.toml cannot be read."
     }
   },
   "additionalProperties": true

@@ -11,8 +11,10 @@ import (
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/session"
+	"github.com/gastownhall/gascity/internal/suspensionstate"
 )
 
 // These tests pin #4703: the agent roster and the rig counts must probe a
@@ -56,40 +58,6 @@ func boundedPoolState(t *testing.T) (*fakeState, *beads.MemStore) {
 		t.Fatalf("start runtime session %s: %v", liveSlotSession, err)
 	}
 	return st, sessions
-}
-
-// agentListWire, getAgentList and agentByNameIn are the /agents list
-// helpers main's handler_agents_configured_test.go defines; that file is not
-// on this branch.
-type agentListWire struct {
-	Items         []agentResponse `json:"items"`
-	Total         int             `json:"total"`
-	Partial       bool            `json:"partial"`
-	PartialErrors []string        `json:"partial_errors"`
-}
-
-func getAgentList(t *testing.T, state *fakeState, query string) agentListWire {
-	t.Helper()
-	h := newTestCityHandlerWith(t, state, New(state))
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest("GET", cityURL(state, "/agents"+query), nil))
-	if rec.Code != http.StatusOK {
-		t.Fatalf("GET /agents%s status = %d, want 200; body: %s", query, rec.Code, rec.Body.String())
-	}
-	var resp agentListWire
-	if err := json.NewDecoder(rec.Body).Decode(&resp); err != nil {
-		t.Fatalf("decode: %v", err)
-	}
-	return resp
-}
-
-func agentByNameIn(items []agentResponse, name string) (agentResponse, bool) {
-	for _, item := range items {
-		if item.Name == name {
-			return item, true
-		}
-	}
-	return agentResponse{}, false
 }
 
 // requireAgentRow returns the row named name, failing the test without one.
@@ -172,23 +140,20 @@ func TestAgentGetReadsBoundedPoolWorkerOffItsRuntimeSession(t *testing.T) {
 // TestAgentGetBoundedPoolOwnNameIsNoSeat pins that GET /agent/<pool> on a pool
 // of several seats reads none of its seats' sessions, whether one seat is
 // recorded or two: the pool's own name is no seat. The seat itself still reads
-// running. On this branch the unlimited pool needs the same rule, since its
-// statusRuntimeSessionName has no template-row guard.
+// running.
 func TestAgentGetBoundedPoolOwnNameIsNoSeat(t *testing.T) {
-	oneSeat := func(maxSessions int) func(*testing.T) *fakeState {
-		return func(t *testing.T) *fakeState {
-			st, sessions := poolIdentityState(t, config.Agent{
-				Name: "archivist", Dir: "specs", Provider: "test-agent",
-				MinActiveSessions: intPtr(0), MaxActiveSessions: intPtr(maxSessions),
-			})
-			if _, err := sessions.Create(poolSessionBeadWithAgentName(boundedPoolTemplate, liveSlot, liveSlotSession)); err != nil {
-				t.Fatalf("create session bead: %v", err)
-			}
-			if err := st.sp.Start(context.Background(), liveSlotSession, runtime.Config{}); err != nil {
-				t.Fatalf("start runtime session %s: %v", liveSlotSession, err)
-			}
-			return st
+	oneSeat := func(t *testing.T) *fakeState {
+		st, sessions := poolIdentityState(t, config.Agent{
+			Name: "archivist", Dir: "specs", Provider: "test-agent",
+			MinActiveSessions: intPtr(0), MaxActiveSessions: intPtr(2),
+		})
+		if _, err := sessions.Create(poolSessionBeadWithAgentName(boundedPoolTemplate, liveSlot, liveSlotSession)); err != nil {
+			t.Fatalf("create session bead: %v", err)
 		}
+		if err := st.sp.Start(context.Background(), liveSlotSession, runtime.Config{}); err != nil {
+			t.Fatalf("start runtime session %s: %v", liveSlotSession, err)
+		}
+		return st
 	}
 	twoSeats := func(t *testing.T) *fakeState {
 		st, _ := boundedPoolState(t)
@@ -198,9 +163,8 @@ func TestAgentGetBoundedPoolOwnNameIsNoSeat(t *testing.T) {
 		name  string
 		state func(*testing.T) *fakeState
 	}{
-		{name: "one seat recorded", state: oneSeat(2)},
+		{name: "one seat recorded", state: oneSeat},
 		{name: "two seats recorded", state: twoSeats},
-		{name: "unlimited pool, one seat recorded", state: oneSeat(-1)},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			st := tt.state(t)
@@ -364,5 +328,39 @@ func TestAgentListReportsUnreadableSessionSnapshot(t *testing.T) {
 	}
 	if !rigs.Partial || !hasSessionsError(rigs.PartialErrors) {
 		t.Errorf("GET /rigs = {partial:%v partial_errors:%q}, want partial with the session store error", rigs.Partial, rigs.PartialErrors)
+	}
+}
+
+// TestAgentAndRigViewsOnASuspendedCityReadNoSessionStore pins that the agent
+// and rig views share /status's suspended-city rule: a suspended city's
+// session store is not read, though every slot's derived name misses, because
+// a read restarts the retired bd proxy. A resumed city's views read it.
+func TestAgentAndRigViewsOnASuspendedCityReadNoSessionStore(t *testing.T) {
+	st, sessions := boundedPoolState(t)
+	counting := &readCountingStore{Store: sessions}
+	st.sessionsBeadStore = counting
+	suspended := true
+	if err := suspensionstate.SetCitySuspended(fsys.OSFS{}, st.cityPath, &suspended); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, path := range []string{"/agents", "/agent/" + liveSlot, "/rigs", "/rig/specs"} {
+		rec := httptest.NewRecorder()
+		newTestCityHandler(t, st).ServeHTTP(rec, httptest.NewRequest("GET", cityURL(st, path), nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s status = %d, want %d: %s", path, rec.Code, http.StatusOK, rec.Body.String())
+		}
+		if n := counting.reads.Load(); n != 0 {
+			t.Fatalf("GET %s on a suspended city read the session store %d time(s)", path, n)
+		}
+	}
+
+	resumed := false
+	if err := suspensionstate.SetCitySuspended(fsys.OSFS{}, st.cityPath, &resumed); err != nil {
+		t.Fatal(err)
+	}
+	checkLiveSlot(t, "GET /agents", requireAgentRow(t, getAgentList(t, st, "").Items, liveSlot))
+	if counting.reads.Load() == 0 {
+		t.Fatal("GET /agents on a resumed city did not read the session store")
 	}
 }

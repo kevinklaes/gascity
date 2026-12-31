@@ -45,17 +45,19 @@ const (
 	// ConfigFileName is the sql-server config bd renders in the proxy root and
 	// hands its Dolt child with --config.
 	ConfigFileName = "config.yaml"
-	// ChildLaunchConfigFileName and ChildRuntimeConfigFileName are the
-	// configs newer bd hands its proxy's Dolt child with --config instead of
-	// ConfigFileName. beads v1.3.3 added the runtime config (the operator
-	// config with only listener.port changed, after a port move); beads
-	// v1.4.0 launches every start attempt from the launch config, a private
-	// snapshot of the operator config. Both live in the proxy root beside
-	// ConfigFileName (beads internal/storage/dbproxy/server/doltserver.go
-	// LaunchConfigFileName, RuntimeConfigFileName), and bd's own upgrade note
-	// for #7184 asks tools that find bd's Dolt by its --config to accept them.
-	ChildLaunchConfigFileName  = "proxy-child.launch-config.yaml"
-	ChildRuntimeConfigFileName = "proxy-child.runtime-config.yaml"
+	// RuntimeConfigFileName is the config bd's proxy launches its Dolt child
+	// from, with --config, after it moved the child off a Beads-chosen port
+	// another process took first (bd v1.3.3, beads#7184): a copy of
+	// ConfigFileName with only listener.port changed, in the same proxy root,
+	// removed when the server stops. config.yaml itself is never rewritten.
+	RuntimeConfigFileName = "proxy-child.runtime-config.yaml"
+	// LaunchConfigFileName is the config bd's proxy launches its Dolt child
+	// from, with --config, from beads v1.4.0 on: a private snapshot of
+	// ConfigFileName that every start attempt runs from, in the same proxy
+	// root (beads internal/storage/dbproxy/server/doltserver.go
+	// LaunchConfigFileName). bd's own upgrade note for #7184 asks tools that
+	// find bd's Dolt by its --config to accept it beside RuntimeConfigFileName.
+	LaunchConfigFileName = "proxy-child.launch-config.yaml"
 	// SidecarFileName is the per-scope client info bd writes under .beads/ when
 	// it initializes a proxied workspace.
 	SidecarFileName = "proxied_server_client_info.json"
@@ -114,8 +116,8 @@ type Record struct {
 }
 
 // RequiresDataAuth reports whether the proxy this record names authenticates
-// every data-port connection with bd's BDPROXY1 handshake, which gc cannot
-// perform.
+// every data-port connection with bd's BDPROXY1 handshake, which gc's own
+// sessions cannot perform.
 //
 // beads v1.4.0 (beads#7885, for #7884) made the proxy read a client-first
 // hello keyed by the owner-only proxy.secret before it dials Dolt or writes a
@@ -128,10 +130,15 @@ type Record struct {
 // and a record with any marker, including a value this package has not seen,
 // names one that serves only bd.
 //
-// gc has no way across that handshake. This package never reads proxy.secret,
-// and beads exports no BDPROXY1 dialer and no library open that uses one
-// (beads#8412 is unmerged; beads#8323 and the 1.4.0 Known issues), so a plain
-// session against such a port waits for a greeting that never comes.
+// gc's own sessions have no way across that handshake: this package never
+// reads proxy.secret, and beads exports no BDPROXY1 dialer (beads#8412 is
+// unmerged), so a plain session against such a port waits for a greeting that
+// never comes. The linked beads v1.4 library speaks the handshake only inside
+// its proxied arm (OpenBestAvailable on a proxied-server workspace), and that
+// open is not read-only: it replays bd's ignored schema lane without
+// consulting it, and gc has no cursor read across the handshake to gate that
+// lane first. So the native lane declines every marked record
+// (data_auth_required) and does not take that arm.
 func (r Record) RequiresDataAuth() bool { return r.ControlProto != 0 }
 
 // Sentinel outcomes of reading and validating a record. They are sentinels
@@ -507,4 +514,22 @@ func ShortID(id string) string {
 		return id
 	}
 	return id[:12]
+}
+
+// SharesCityRoot reports whether scopeRoot, a scope other than the city,
+// resolves the city scope's proxy root, so one proxy serves both. A root
+// either side cannot resolve answers false.
+func SharesCityRoot(cityScopeRoot, scopeRoot string) bool {
+	if cityScopeRoot == "" || pathutil.SamePath(cityScopeRoot, scopeRoot) {
+		return false
+	}
+	cityRoot, err := ProviderRoot(cityScopeRoot)
+	if err != nil || cityRoot == "" {
+		return false
+	}
+	root, err := ProviderRoot(scopeRoot)
+	if err != nil || root == "" {
+		return false
+	}
+	return pathutil.SamePath(cityRoot, root)
 }

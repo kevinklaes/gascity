@@ -195,11 +195,15 @@ For stream mode, keep these separate:
 ## The `actor` Field
 
 `actor` names who recorded the event, which is not always who made the change
-it reports. The orchestrator records every `bead.*` event from its bead cache
-under the actor `cache-reconcile`: a write it made through the cache, or a
-change the cache noticed when it re-read the store, such as a bead another
-process closed. `cache-reconcile` names the cache, not the agent or person who
-closed or changed the bead.
+it reports. The orchestrator records `bead.*` events from its bead cache under
+one of two actors:
+
+| Actor | Meaning |
+|-------|---------|
+| `cache-local` | A write the orchestrator made through its cache. |
+| `cache-reconcile` | A change the cache noticed when it re-read the store, such as a bead another process closed. |
+
+Neither names the agent or person who closed or changed the bead.
 
 ## Errors
 

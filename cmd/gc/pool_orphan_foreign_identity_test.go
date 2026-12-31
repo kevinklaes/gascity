@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -11,11 +10,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/beads/beadstest"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/runtime"
@@ -893,7 +892,7 @@ func TestReleaseOrphanedPoolAssignments_ProvenanceLookupFailure(t *testing.T) {
 				[]beads.Bead{foreign, seat},
 				[]beads.Store{rigStore, rigStore},
 				[]string{"repo", "repo"},
-				map[string]beads.Store{"repo": rigStore}, nil, nil)
+				map[string]beads.Store{"repo": rigStore}, nil, nil, nil)
 
 			if gotReleased := len(released) == 1 && released[0].ID == seat.ID; gotReleased != tc.wantReleased || len(released) > 1 {
 				t.Fatalf("released = %v, want seat claim %s released = %v", released, seat.ID, tc.wantReleased)
@@ -930,21 +929,6 @@ func TestReleaseOrphanedPoolAssignments_ProvenanceLookupFailure(t *testing.T) {
 	}
 }
 
-// closeNotifications collects the bead.closed notifications a cache emits.
-type closeNotifications struct {
-	mu  sync.Mutex
-	ids []string
-}
-
-func (r *closeNotifications) record(eventType, beadID string, _ json.RawMessage) {
-	if eventType != events.BeadClosed {
-		return
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.ids = append(r.ids, beadID)
-}
-
 // TestReleaseOrphanedPoolAssignments_ProvenanceLookupThroughCache runs the
 // namepool-trim case through a primed CachingStore, the session store
 // production hands the sweep. The cache holds only open beads, so the seat's
@@ -969,7 +953,7 @@ func TestReleaseOrphanedPoolAssignments_ProvenanceLookupThroughCache(t *testing.
 		[]beads.Bead{foreign, seat},
 		[]beads.Store{rigStore, rigStore},
 		[]string{"repo", "repo"},
-		map[string]beads.Store{"repo": rigStore}, nil, nil)
+		map[string]beads.Store{"repo": rigStore}, nil, nil, nil)
 
 	if len(released) != 1 || released[0].ID != seat.ID {
 		t.Fatalf("released = %v, want exactly [%s] (the closed seat's claim)", released, seat.ID)
@@ -1027,11 +1011,11 @@ func TestReleaseOrphanedPoolAssignments_ProvenanceReadBudget(t *testing.T) {
 	// answers to, and one whose closed record answers under its alias.
 	unit := &provenanceLookupStore{Store: beads.NewMemStore()}
 	seedSeatSessionBead(t, unit.Store, false, map[string]string{"alias": "repo/nux"})
-	if found, err := session.HasRecordAnsweringTo(unit, "repo/dalinar"); err != nil || found {
+	if found, err := session.HasRecordAnsweringTo(beadstest.Sessions(unit), "repo/dalinar"); err != nil || found {
 		t.Fatalf("fixture: miss lookup = %v, %v; want no record", found, err)
 	}
 	missReads := len(unit.closedQueries)
-	if found, err := session.HasRecordAnsweringTo(unit, "repo/nux"); err != nil || !found {
+	if found, err := session.HasRecordAnsweringTo(beadstest.Sessions(unit), "repo/nux"); err != nil || !found {
 		t.Fatalf("fixture: hit lookup = %v, %v; want the seat's record", found, err)
 	}
 	hitReads := len(unit.closedQueries) - missReads
@@ -1071,7 +1055,7 @@ func TestReleaseOrphanedPoolAssignments_ProvenanceReadBudget(t *testing.T) {
 				}
 				sessions := &provenanceLookupStore{Store: cityStore}
 				releaseOrphanedPoolAssignments(cityStore, beads.SessionStore{Store: sessions}, trimmedNamepoolTestCity(t), t.TempDir(), nil,
-					work, stores, refs, map[string]beads.Store{"repo": rigStore}, nil, nil)
+					work, stores, refs, map[string]beads.Store{"repo": rigStore}, nil, nil, nil)
 
 				for _, query := range sessions.closedQueries {
 					if len(query.Metadata) == 0 {
@@ -1128,7 +1112,7 @@ func TestCityRuntimeBeadReconcileTick_ReleasesTrimmedSeatClaimAfterClose(t *test
 	if err := cityStore.Close(seat.ID); err != nil {
 		t.Fatalf("Close seat: %v", err)
 	}
-	unclaimWorkAssignedToRetiredSessionBead(cityPath, cfg, cityStore, rigStores, seat, "", io.Discard)
+	unclaimWorkAssignedToRetiredSessionBead(testWorkLegs(cityPath, cfg, cityStore, rigStores), cityStore, seat, "", io.Discard)
 	if got, err := rigStore.Get(claim.ID); err != nil || got.Assignee != "repo/nux" {
 		t.Fatalf("precondition: claim after close = %+v, %v; the close lane released the alias claim itself, so the sweep is no longer the lane under test", got, err)
 	}
@@ -1158,7 +1142,7 @@ func TestCityRuntimeBeadReconcileTick_ReleasesTrimmedSeatClaimAfterClose(t *test
 		stdout:              io.Discard,
 		stderr:              &stderr,
 	}
-	cr.beadReconcileTick(context.Background(), result, snapshot, nil, false)
+	cr.beadReconcileTick(context.Background(), newSeatWork(cr.workLegs()), result, snapshot, nil, false)
 
 	gotClaim, err := rigStore.Get(claim.ID)
 	if err != nil {
@@ -1298,7 +1282,7 @@ func TestCityRuntimeBeadReconcileTick_OrphanCloseReleasesTrimmedSeatAndClosesIt(
 		stdout:              io.Discard,
 		stderr:              &stderr,
 	}
-	cr.beadReconcileTick(context.Background(), result, newSessionBeadSnapshot([]beads.Bead{seat}), nil, false)
+	cr.beadReconcileTick(context.Background(), newSeatWork(cr.workLegs()), result, newSessionBeadSnapshot([]beads.Bead{seat}), nil, false)
 
 	gotClaim, err := rigStore.Get(claim.ID)
 	if err != nil {

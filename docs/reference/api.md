@@ -39,9 +39,25 @@ The spec is the full reference. A brief summary of the surfaces:
   `GET/PATCH/DELETE` on `/v0/city/{cityName}/agent/{base}` and SSE
   `/v0/city/{cityName}/agent/{base}/output/stream`.
 - **Beads (work units).** CRUD under `/v0/city/{cityName}/beads`,
-  query + hook operations, dependencies, labels.
-- **Sessions.** CRUD under `/v0/city/{cityName}/sessions`, submit,
-  prompt, resume, interaction response, transcript, SSE stream.
+  query + hook operations, dependencies, labels. A generic bead create
+  (`POST /v0/city/{cityName}/beads`) or update (`PATCH
+  /v0/city/{cityName}/bead/{id}` or `POST .../bead/{id}/update`) is
+  refused with 422 and nothing written when it carries a metadata key
+  that is not a valid bead-metadata key or a label that does not read
+  back as itself from one CSV record (a comma, a quote, a newline or a
+  carriage return; bd reads labels as CSV), when it would make a row a
+  session or stop it being one (its type or the `gc:session` label), or
+  when it sets, on a session row, a key the session's disposition decodes
+  (`held_until`, `sleep_intent`, `wait_hold`, `quarantined_until`,
+  `suspended_at`, `state`, `sleep_reason`): only the session verbs
+  (`suspend`, `wake`, `kill`, `gc runtime heartbeat`, `gc session wait`)
+  set those. Each refusal names the offending field in `errors[]`.
+  `gc bd update --set-metadata` on a session bead is an operator escape
+  hatch: it bypasses the disposition and nothing checks it.
+- **Sessions.** CRUD under `/v0/city/{cityName}/sessions`, submit
+  (and its `/messages` alias), wake, suspend, stop, kill, close,
+  interaction response, transcript, SSE stream. An explicit operator
+  resume is `resume: true` on submit or messages.
 - **External messaging.** `POST /v0/city/{cityName}/extmsg/adapters`
   registers a client's callback URL for a provider/account,
   `POST /v0/city/{cityName}/extmsg/inbound` delivers a turn to the
@@ -72,8 +88,9 @@ Several endpoints report an agent count, and each counts something different:
 |----------|-------|----------------|
 | `GET /v0/city/{cityName}` | `agent_count` | Agent entries in the city's composed config: a rig-scoped agent once per rig, a pool once. |
 | `GET /v0/city/{cityName}/status` | `agents.total`, and `agent_count` (deprecated, the same number) | Agent rows after pool expansion: every slot of a bounded pool (`max_active_sessions` of them), and the running or recorded sessions of an unlimited pool. |
-| `GET /v0/city/{cityName}/agents` | `total` (no `agent_count`) | The rows returned after the `rig`, `pool` and `running` filters: every slot of a bounded pool, and the running sessions of an unlimited pool. |
+| `GET /v0/city/{cityName}/agents` | `total` (no `agent_count`) | The rows returned after the `rig`, `pool` and `running` filters: every slot of a bounded pool, and the running sessions of an unlimited pool, or one row under the pool's own name when none is running. |
 | `GET /v0/city/{cityName}/rigs`, `GET /v0/city/{cityName}/rig/{name}` | `agent_count` on each rig | That rig's agent rows: every slot of a bounded pool, and the running sessions of an unlimited pool. |
+| `GET /v0/city/{cityName}/config` | `patches.agent_count` | The `[[patches.agent]]` blocks the config declares, not agents. `/config/defaults` reports no `patches`. |
 
 ## Request and response headers
 
@@ -140,9 +157,9 @@ cannot parse and `415 Unsupported Media Type` for an unsupported content type;
 the `code`/`type` is the constant across those statuses, and the `errors` array
 pinpoints the fields that failed. A few endpoints perform their own additional
 validation and return a code-less `400`/`422` until converted, so treat a
-missing `code` as a legacy path (match on `status`/`detail`). Operations that
-enumerate their error responses (currently the bead and sling endpoints) list
-each status explicitly in the spec; others declare a single catch-all `default`
+missing `code` as a legacy path (match on `status`/`detail`). Most operations
+enumerate their error responses, listing each status explicitly in the spec; a
+few (including the event streams) still declare a single catch-all `default`
 error response. An enumerated list covers the operation's own errors plus the
 always-applied middleware errors (e.g. `403` on mutations); framework-level
 transport statuses may still occur, as with any HTTP API.
@@ -298,13 +315,23 @@ behavior, heartbeat suppression, and the `--seq` plain-text cursor format, see
 
 Per-city routes are available only after the supervisor marks the city
 `running=true` in `GET /v0/cities`. During startup reconciliation, a city can
-appear in the city list with `running=false` and `status=starting_agents`; in
-that window typed `/v0/city/{cityName}/...` routes return `404` with
-`not_found: city not found or not running: <cityName>`. The raw
-`/v0/city/{cityName}/svc/*` workspace-service proxy is outside the Huma-typed
-API surface and returns the static readiness detail
-`not_found: city not found or not running`. Clients should use the supervisor
-city list or lifecycle events as the readiness boundary before issuing per-city
+appear in the city list with `running=false` and a startup `status` such as
+`starting_agents`. The answer for a per-city request depends on why the city is
+not running:
+
+| City state | Response |
+|---|---|
+| Starting | `503` with `Retry-After: 5` and a `detail` that begins `city_starting:`, for example `city_starting: <cityName> is still starting (status=<status>); retry shortly`. |
+| Unknown, stopped, or failed to initialize (`init_failed`) | `404` with `code` `city-not-found` and `not_found: city not found or not running: <cityName>`. |
+
+The `503` applies to the typed `/v0/city/{cityName}/...` routes, the SSE
+streams, and the raw `/v0/city/{cityName}/svc/*` workspace-service proxy. The
+proxy sits outside the typed API surface, so its `404` carries the static detail
+`not_found: city not found or not running`. Match a starting city on the `503`
+status and the `city_starting:` prefix: other `503` responses, such as
+`supervisor unavailable`, do not mean the city is about to come up. Clients can
+retry a starting city after `Retry-After`, and should use the supervisor city
+list or lifecycle events as the readiness boundary before issuing per-city
 requests.
 
 - `GET /v0/city/{cityName}/events`
@@ -326,6 +353,21 @@ requests.
   `EventStreamEnvelope` JSON object per line.
 - `gc events --seq` in city scope prints the API's `X-GC-Index` value.
 
+#### Snapshot index
+
+City responses that carry `X-GC-Index` report the city event sequence
+captured before the response's state was read, including when the body
+comes from a response cache or an `Idempotency-Key` replay. Resuming the
+city event stream after that value (`after_seq` or `Last-Event-ID`), or
+blocking on it with `?index=`, observes every change made through the
+supervisor that the body does not already reflect. A change the body does
+reflect may be delivered again, so apply events idempotently by `seq`.
+
+A change that another process writes directly to the city's stores is
+reflected once the supervisor applies its event. A response served in
+between can report an index at or past that event without reflecting the
+change.
+
 ### Supervisor Scope
 
 - `GET /v0/events`
@@ -346,6 +388,80 @@ requests.
   output one `TaggedEventStreamEnvelope` JSON object per line.
 - `gc events --seq` in supervisor scope prints the current composite
   supervisor cursor, suitable for `--after-cursor`.
+
+### Pending Interactions
+
+A session that stops to ask a human something — a tool approval prompt or
+a question — has a *pending interaction*. `GET /v0/city/{cityName}/pending`
+lists them; `GET /v0/city/{cityName}/session/{id}/pending` returns one in
+full; `POST /v0/city/{cityName}/session/{id}/respond` answers it.
+
+A question dialog (`kind` `question`) lists the options it can be answered
+with in `options`. Answer it with `POST .../respond` and `action` `select`,
+`text` naming one of those options by label (or by number, when no option
+carries that label), and the question's `request_id`. A page that lists no
+options — a multi-select page, or one whose options show previews — is
+answered in the session's terminal, as are free-text and chat rows. A
+`respond` the page does not offer returns 409 `invalid_interaction`.
+
+The city event stream (and the supervisor stream, tagged with the city)
+also carries each change as an event, so a client does not have to poll:
+
+- `session.pending` — a session gained an interaction. The payload
+  (`SessionPendingPayload`) has `session_id`, `request_id`, `kind`,
+  `prompt`, `options`, `metadata`, and the session's `template` and
+  `alias`: enough to show the prompt and answer it by `request_id`
+  without another read.
+- `session.pending_cleared` — that interaction is gone. The payload
+  (`SessionPendingClearedPayload`) repeats `session_id`, `request_id`,
+  and `kind`, and gives a `reason`: `resolved` (answered or withdrawn),
+  `replaced` (a different interaction is now pending; its
+  `session.pending` follows), or `session_gone` (the session is no longer
+  active).
+
+Each fires once per transition, not once per detection pass. The city's
+controller detects them whether or not any client is watching, so orders
+and agents can react to them too. It checks every active session every 5
+seconds, re-reading a session's screen only when its output changed since
+the last read, and immediately after a successful `respond`. Its probe is
+the runtime's own pending detector, the same one `GET .../pending` uses.
+
+Resuming: a client that reconnects with `Last-Event-ID` (or `after_seq` /
+`after_cursor`) gets the transitions it missed and needs no extra call.
+Transitions are written to the city event log. When the controller
+restarts it rebuilds what it has announced from that log, so it announces
+nothing twice and clears what was answered while it was down. A client
+connecting without a cursor starts at the head of the log, so it should
+read `GET /v0/city/{cityName}/pending` once and apply events from there.
+
+### Session List Changes
+
+A client that shows the city's sessions can follow the event stream
+instead of polling `GET /v0/city/{cityName}/sessions`:
+
+| Event | Fires when | Payload |
+|---|---|---|
+| `session.created` | a session joins the open set: it was created, or a closed session was reopened | `SessionCreatedPayload`: `session_id`, `template`, `title`, `alias`, `agent_name` |
+| `session.closed` | a session leaves the open set: it closed | `SessionClosedPayload`: the same fields plus `reason`, the close reason the session records |
+
+Each fires once per transition, for sessions created or closed by any
+path (the CLI, the API, or the orchestrator's own pools), whether or not
+a client is watching. Each also agrees with the session list when it
+fires: a late or out-of-date report of a session's state announces
+nothing. The envelope's `subject` and `session_id` are the session ID.
+Read the session list once when you connect, then apply these events;
+reconnect with `Last-Event-ID` (or `after_seq` / `after_cursor`) to get
+the transitions you missed.
+
+Treat the events as idempotent updates to the list you read:
+
+- After the orchestrator restarts, an open session is announced as
+  created the first time it changes, and a close can be announced a
+  second time.
+- A transition that happens while the orchestrator is down can be missed.
+- A session that closes and reopens, or reopens and closes, before the
+  orchestrator has processed the first change is announced only in the
+  state it ends in.
 
 ### Transport vs Semantic Type
 

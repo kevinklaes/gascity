@@ -14,16 +14,18 @@ package beads
 // Optional capabilities (e.g. Counter, GraphApplyStore, GraphApplyFor,
 // StorageCreateStore, Backing/ReadyLive) are NOT promoted through the embedding:
 // a type assertion on a typed store value asserts on the wrapper, not the
-// underlying store, and will fail. Access optional capabilities by asserting on
-// the embedded .Store field instead (e.g. `c, ok := s.Store.(beads.Counter)`).
-// Likewise pass the unwrapped .Store field when calling a generic Store helper
-// that is shared across multiple classes.
+// underlying store, and will fail. Reach an optional capability with
+// beads.As (class_store_as.go), which sees through the handle:
+// `c, ok := beads.As[beads.Counter](s)`. Older code asserts on the embedded
+// .Store field instead; the storeclass lint baselines those unwraps and
+// assertions, and they only shrink. A typed handle is itself a Store, so it
+// passes to a generic Store helper without an unwrap.
 
 // WorkStore is a strongly-typed view over a single Store holding work beads
 // (the city's general task ledger). It is backed by the same underlying store
 // it wraps; the wrapper exists so the compiler enforces that a work-class
-// consumer cannot be handed another class's store. Access optional capabilities
-// by asserting on the embedded .Store field.
+// consumer cannot be handed another class's store. Reach optional capabilities
+// with beads.As.
 type WorkStore struct {
 	Store
 }
@@ -31,33 +33,17 @@ type WorkStore struct {
 // GraphStore is a strongly-typed view over a single Store holding graph beads
 // (controller graph / molecule state). It is backed by the same underlying
 // store it wraps; the wrapper exists so the compiler enforces that a graph-class
-// consumer cannot be handed another class's store. Access optional capabilities
-// by asserting on the embedded .Store field.
+// consumer cannot be handed another class's store. Reach optional capabilities
+// with beads.As.
 type GraphStore struct {
 	Store
-}
-
-// RelocatedGraphStore returns the graph-class binding when it is a store
-// distinct from the city's work store, and nil otherwise. A nil result means
-// the graph class is not relocated, so graph beads belong next to the work
-// they serve: a sling cooks its workflow in the source bead's own store, and a
-// federated read adds no second leg for a binding that is the city leg.
-//
-// The == is identity over store values a constructor opened; every one of
-// those is pointer-typed, so the comparison cannot panic on an uncomparable
-// dynamic type.
-func RelocatedGraphStore(binding, cityStore Store) Store {
-	if binding == nil || binding == cityStore {
-		return nil
-	}
-	return binding
 }
 
 // SessionStore is a strongly-typed view over a single Store holding session
 // beads (session lifecycle projection). It is backed by the same underlying
 // store it wraps; the wrapper exists so the compiler enforces that a
-// session-class consumer cannot be handed another class's store. Access optional
-// capabilities by asserting on the embedded .Store field.
+// session-class consumer cannot be handed another class's store. Reach optional
+// capabilities with beads.As.
 type SessionStore struct {
 	Store
 }
@@ -65,8 +51,7 @@ type SessionStore struct {
 // MailStore is a strongly-typed view over a single Store holding mail beads
 // (inter-agent messages). It is backed by the same underlying store it wraps;
 // the wrapper exists so the compiler enforces that a mail-class consumer cannot
-// be handed another class's store. Access optional capabilities by asserting on
-// the embedded .Store field.
+// be handed another class's store. Reach optional capabilities with beads.As.
 type MailStore struct {
 	Store
 }
@@ -74,8 +59,8 @@ type MailStore struct {
 // OrdersStore is a strongly-typed view over a single Store holding order beads
 // (scheduled/event-gated formula triggers). It is backed by the same underlying
 // store it wraps; the wrapper exists so the compiler enforces that an
-// orders-class consumer cannot be handed another class's store. Access optional
-// capabilities by asserting on the embedded .Store field.
+// orders-class consumer cannot be handed another class's store. Reach optional
+// capabilities with beads.As.
 type OrdersStore struct {
 	Store
 }
@@ -83,8 +68,7 @@ type OrdersStore struct {
 // NudgesStore is a strongly-typed view over a single Store holding nudge beads
 // (session nudges). It is backed by the same underlying store it wraps; the
 // wrapper exists so the compiler enforces that a nudges-class consumer cannot be
-// handed another class's store. Access optional capabilities by asserting on the
-// embedded .Store field.
+// handed another class's store. Reach optional capabilities with beads.As.
 type NudgesStore struct {
 	Store
 }
@@ -93,8 +77,9 @@ type NudgesStore struct {
 // conditional-writes resolution target, so ResolveConditionalWriter works on
 // a typed handle without the caller remembering to unwrap — the one optional
 // capability where forgetting the unwrap would not fail loudly but silently
-// resolve unset→legacy (fatal under require). All other optional capabilities
-// keep the assert-on-.Store convention above.
+// resolve unset→legacy (fatal under require). Every other optional capability
+// goes through beads.As; an assertion on .Store is the older unwrap the
+// storeclass lint baselines.
 
 // ConditionalWritesResolveTarget declares the wrapped store as the
 // conditional-writes resolution target.
