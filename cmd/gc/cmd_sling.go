@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -24,6 +25,7 @@ import (
 	"github.com/gastownhall/gascity/internal/coordclass"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/formula"
+	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/git"
 	"github.com/gastownhall/gascity/internal/graphroute"
 	"github.com/gastownhall/gascity/internal/graphv2"
@@ -572,16 +574,19 @@ func cmdSlingWithJSON(args []string, isFormula, doNudge, force bool, title strin
 		}
 	}
 	sourceWorkflowScanWarnings := make(map[string]struct{})
-	// openSourceWorkflowViews opens every candidate source-workflow store
-	// through its authoritative provider. It tolerates a store that fails to
-	// open: the views that opened come back, and each store that did not is
-	// listed as a skip for its caller to judge.
-	openSourceWorkflowViews := func() ([]convoyStoreView, []sourceWorkflowStoreSkip, error) {
-		return openSourceWorkflowStoresWithProvider(cfg, cityPath, "", func(scopeRoot string) string {
-			return authoritativeBeadsProviderForScope(scopeRoot, cityPath)
-		}, func(dir string) (beads.Store, error) {
-			return openAuthoritativeStoreAtForCity(dir, cityPath)
-		})
+	openScopeStore := func(dir string) (beads.Store, error) {
+		return openAuthoritativeStoreAtForCity(dir, cityPath)
+	}
+	// Both scans of this launch, for live workflows of the same bead and for the
+	// caller's claims, leave the same suspended rigs alone.
+	suspendedRigs := &sling.SuspendedRigFilter{
+		FS:       fsys.OSFS{},
+		CityPath: cityPath,
+		Cfg:      cfg,
+		StoreRef: storeRef,
+		Target:   a,
+		BeadID:   beadOrFormula,
+		Tracef:   sling.SlingTracef,
 	}
 	var eventRecorder events.Recorder
 	if !dryRun {
@@ -618,19 +623,7 @@ func cmdSlingWithJSON(args []string, isFormula, doNudge, force bool, title strin
 		ExecutionWorkStore: executionEmitStore(store, cityPath),
 		StoreRef:           storeRef,
 		SourceWorkflowStores: func() ([]sling.SourceWorkflowStore, error) {
-			stores, skips, err := openSourceWorkflowViews()
-			unscannedSkips, selectedRecovered := unscannedSourceWorkflowStoreSkips(cfg, cityPath, storeRef, skips)
-			if err != nil && !selectedRecovered {
-				return nil, err
-			}
-			if len(unscannedSkips) > 0 {
-				// The sling callback cannot push into SlingResult from
-				// this depth, but stderr is the only channel operators
-				// look at; silence here means singleton coverage can
-				// degrade without any breadcrumb.
-				fmt.Fprintln(stderr, "warning:", formatSourceWorkflowStoreSkips(unscannedSkips)) //nolint:errcheck
-			}
-			return sourceWorkflowStoresFromViews(cfg, cityPath, cityName, stores)
+			return slingSourceWorkflowStores(cfg, cityPath, cityName, storeRef, suspendedRigs.LeftOut(), openScopeStore, stderr)
 		},
 		SourceWorkflowStoreScanWarning: func(storeRef string, scanErr error) {
 			key := strings.TrimSpace(storeRef)
@@ -645,7 +638,10 @@ func cmdSlingWithJSON(args []string, isFormula, doNudge, force bool, title strin
 		},
 	}
 
-	inheritSlingInitiator(&opts, slingClaimStoresFor(cfg, cityPath, cityName, openSourceWorkflowViews), os.Getenv, stderr)
+	openClaimViews := func() ([]convoyStoreView, []sourceWorkflowStoreSkip, error) {
+		return openSlingClaimViews(cfg, cityPath, suspendedRigs.LeftOut(), slingCallerRig(cfg), openScopeStore)
+	}
+	inheritSlingInitiator(&opts, slingClaimStoresFor(cfg, cityPath, cityName, openClaimViews), os.Getenv, stderr)
 	nudge := func(a *config.Agent, beadID string, stdout, stderr io.Writer) {
 		doSlingNudge(a, cityName, cityPath, cfg, sp, store, beadID, stdout, stderr)
 	}
@@ -1505,6 +1501,101 @@ func printCrossRigSection(w func(string), beadID string, a config.Agent, cfg *co
 		w("  Without --force, sling would refuse to route (exit 1).")
 		w("")
 	}
+}
+
+// slingConfigWithoutRigs returns cfg without the rigs in leftOut. cfg itself is
+// not changed.
+func slingConfigWithoutRigs(cfg *config.City, leftOut map[string]bool) *config.City {
+	if len(leftOut) == 0 {
+		return cfg
+	}
+	without := *cfg
+	without.Rigs = make([]config.Rig, 0, len(cfg.Rigs))
+	for _, rig := range cfg.Rigs {
+		if !leftOut[rig.Name] {
+			without.Rigs = append(without.Rigs, rig)
+		}
+	}
+	return &without
+}
+
+// slingScopeProvider names the beads provider of a scope for the scans of a
+// launch: the authoritative one, as for the launch's own store.
+func slingScopeProvider(cityPath string) func(string) string {
+	return func(scopeRoot string) string {
+		return authoritativeBeadsProviderForScope(scopeRoot, cityPath)
+	}
+}
+
+// openSlingStoreViews opens the city and rig stores a launch scans, without the
+// rigs in leftOut. It tolerates a store that fails to open: the views that
+// opened come back, and each store that did not is listed as a skip for its
+// caller to judge.
+func openSlingStoreViews(cfg *config.City, cityPath string, leftOut map[string]bool, openStore func(string) (beads.Store, error)) ([]convoyStoreView, []sourceWorkflowStoreSkip, error) {
+	return openSourceWorkflowStoresWithProvider(slingConfigWithoutRigs(cfg, leftOut), cityPath, "", slingScopeProvider(cityPath), openStore)
+}
+
+// slingCallerRig returns the rig a sling is called from: GC_RIG when it names a
+// configured rig, else the rig that encloses GC_DIR or the current folder. It
+// is "" when none does.
+func slingCallerRig(cfg *config.City) string {
+	name := strings.TrimSpace(os.Getenv("GC_RIG"))
+	if slices.ContainsFunc(cfg.Rigs, func(rig config.Rig) bool { return rig.Name == name }) {
+		return name
+	}
+	return currentRigContext(cfg)
+}
+
+// openSlingClaimViews opens the stores that can hold the calling session's
+// claims. The rigs in leftOut are suspended and stay closed, except the
+// caller's own: a session can still hold a claim in the rig it works in. No
+// left-out rig is named in the result, because the claim scan reads every store
+// it is given.
+func openSlingClaimViews(cfg *config.City, cityPath string, leftOut map[string]bool, callerRig string, openStore func(string) (beads.Store, error)) ([]convoyStoreView, []sourceWorkflowStoreSkip, error) {
+	leftOut = maps.Clone(leftOut)
+	delete(leftOut, callerRig)
+	return openSlingStoreViews(cfg, cityPath, leftOut, openStore)
+}
+
+// slingSourceWorkflowStores opens the stores the singleton guard of a launch
+// scans. The rigs in leftOut are suspended and stay closed: each is listed
+// without its store, so that only a lookup whose id points there opens it.
+//
+// A left-out rig gets no entry when it has no store path, or when its store is
+// also the store of the city or of another rig that was opened here.
+func slingSourceWorkflowStores(cfg *config.City, cityPath, cityName, storeRef string, leftOut map[string]bool, openStore func(string) (beads.Store, error), stderr io.Writer) ([]sling.SourceWorkflowStore, error) {
+	views, skips, err := openSlingStoreViews(cfg, cityPath, leftOut, openStore)
+	unscannedSkips, selectedRecovered := unscannedSourceWorkflowStoreSkips(cfg, cityPath, storeRef, skips)
+	if err != nil && !selectedRecovered {
+		return nil, err
+	}
+	if len(unscannedSkips) > 0 {
+		// The sling callback cannot push into SlingResult from
+		// this depth, but stderr is the only channel operators
+		// look at; silence here means singleton coverage can
+		// degrade without any breadcrumb.
+		fmt.Fprintln(stderr, "warning:", formatSourceWorkflowStoreSkips(unscannedSkips)) //nolint:errcheck
+	}
+	stores, err := sourceWorkflowStoresFromViews(cfg, cityPath, cityName, views)
+	if err != nil || len(leftOut) == 0 {
+		return stores, err
+	}
+	scanned := convoyStoreCandidatesWithProvider(slingConfigWithoutRigs(cfg, leftOut), cityPath, "", slingScopeProvider(cityPath))
+	candidates := convoyStoreCandidatesWithProvider(cfg, cityPath, "", slingScopeProvider(cityPath))
+	for _, rig := range cfg.Rigs {
+		if !leftOut[rig.Name] || strings.TrimSpace(rig.Path) == "" {
+			continue
+		}
+		dir := resolveStoreScopeRoot(cityPath, rig.Path)
+		if slices.Contains(scanned, dir) || !slices.Contains(candidates, dir) {
+			continue
+		}
+		stores = append(stores, sling.SourceWorkflowStore{
+			StoreRef:      "rig:" + rig.Name,
+			OpenSuspended: func() (beads.Store, error) { return openStore(dir) },
+		})
+	}
+	return stores, nil
 }
 
 // sourceWorkflowStoresFromViews projects the source-workflow store scan onto
