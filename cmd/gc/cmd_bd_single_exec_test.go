@@ -200,6 +200,10 @@ func TestResolveBdScopeTargetSkipsProbesThatCannotChangeTheAnswer(t *testing.T) 
 		{"city id from rig cwd", rigDir, "", []string{"show", "demo-abc"}, false, 0, "city"},
 		{"city id json from rig cwd", rigDir, "", []string{"show", "demo-abc", "--json"}, true, 0, "city"},
 		{"rig id from city cwd", cityDir, "", []string{"show", "fe-abc"}, false, 0, "rig"},
+		// The core scripts' bead_lookup: it runs in the city's folder and trusts
+		// a "not found", so the id must reach the store that owns its prefix.
+		{"rig id after -- from city cwd", cityDir, "", []string{"show", "--json", "--", "fe-abc"}, false, 0, "rig"},
+		{"city id after -- from city cwd", cityDir, "", []string{"show", "--json", "--", "demo-abc"}, false, 0, "city"},
 		{"city id write from rig cwd", rigDir, "", []string{"update", "demo-abc", "--set-metadata", "k=v"}, false, 0, "city"},
 		{"rig id close from city cwd", cityDir, "", []string{"close", "fe-abc", "--reason", "done"}, false, 0, "rig"},
 		{"GC_RIG selects rig, city id", cityDir, "frontend", []string{"show", "demo-abc"}, false, 0, "city"},

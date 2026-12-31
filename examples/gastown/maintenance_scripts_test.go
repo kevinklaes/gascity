@@ -161,7 +161,7 @@ EOF
 	    fi
     ;;
 esac
-exit 1
+`+bdShowNotFoundStubArm+`exit 1
 `)
 
 	env := map[string]string{
@@ -266,7 +266,7 @@ EOF
     fi
     ;;
 esac
-exit 1
+`+bdShowNotFoundStubArm+`exit 1
 `)
 }
 
@@ -408,7 +408,7 @@ EOF
     fi
     ;;
 esac
-exit 1
+`+bdShowNotFoundStubArm+`exit 1
 `)
 }
 
@@ -562,7 +562,7 @@ EOF
 	    fi
     ;;
 esac
-exit 1
+`+bdShowNotFoundStubArm+`exit 1
 `)
 
 	env := map[string]string{
@@ -945,7 +945,7 @@ EOF
     fi
     ;;
 esac
-exit 1
+`+bdShowNotFoundStubArm+`exit 1
 `)
 
 	env := map[string]string{
@@ -1218,9 +1218,9 @@ func TestOrphanSweepTreatsPoolSessionNameSelfProbeAsUnverifiable(t *testing.T) {
 			// The session list carries an unrelated keepalive row but not the
 			// pool seat: the transient window in which a cycling seat is
 			// absent from the snapshot, which drops the sweep through to the
-			// self-probe fail-safe. `bd show <assignee>` is left unhandled so
-			// it exits non-zero, exactly as the real binary does when handed a
-			// session name instead of a bead id. Both seats reconstruct from
+			// self-probe fail-safe. `bd show <assignee>` answers "not found",
+			// exactly as the real binary does when handed a session name
+			// instead of a bead id. Both seats reconstruct from
 			// these configured agents, which is what marks them as seats
 			// rather than ephemeral sessions.
 			writeExecutable(t, filepath.Join(binDir, "gc"), fmt.Sprintf(`#!/bin/sh
@@ -1277,7 +1277,7 @@ EOF
     fi
     ;;
 esac
-exit 1
+`+bdShowNotFoundStubArm+`exit 1
 `, tt.workID, tt.assignee, tt.workID, tt.workID, tt.assignee))
 
 			env := map[string]string{
@@ -1520,7 +1520,7 @@ EOF
 	    fi
     ;;
 esac
-exit 1
+`+bdShowNotFoundStubArm+`exit 1
 `)
 
 	env := map[string]string{
@@ -1649,7 +1649,7 @@ EOF
 	    fi
     ;;
 esac
-exit 1
+`+bdShowNotFoundStubArm+`exit 1
 `)
 
 	env := map[string]string{
@@ -1776,7 +1776,7 @@ EOF
 	    fi
     ;;
 esac
-exit 1
+`+bdShowNotFoundStubArm+`exit 1
 `)
 
 	env := map[string]string{
@@ -2107,6 +2107,8 @@ if [ "$*" = "bd show --json -- $ORPHAN_SWEEP_ORPHAN_ID" ]; then
   exit 0
 fi
 if [ "$*" = "bd show --json -- $ORPHAN_SWEEP_ORPHAN_ASSIGNEE" ]; then
+  echo "Issue $ORPHAN_SWEEP_ORPHAN_ASSIGNEE not found" >&2
+  echo "Hint: use 'bd list' to see available issues" >&2
   exit 1
 fi
 # The metadata value holds " -- " itself, so match by argument, not on "$*":
@@ -2403,7 +2405,7 @@ EOF
 	    fi
     ;;
 esac
-exit 1
+`+bdShowNotFoundStubArm+`exit 1
 `)
 
 	env := map[string]string{
@@ -2604,7 +2606,7 @@ EOF
     fi
     ;;
 esac
-exit 1
+`+bdShowNotFoundStubArm+`exit 1
 `)
 
 	env := map[string]string{
@@ -2706,9 +2708,9 @@ func TestOrphanSweepSelfProbeShieldsConfiguredIdentitiesNotEphemerals(t *testing
 
 			// The session list carries an unrelated keepalive row, so the
 			// assignee is absent from the snapshot and the sweep drops through
-			// to the self-probe. `bd show <assignee>` is left unhandled so it
-			// exits non-zero, exactly as the real binary does when handed a
-			// session name instead of a bead id. A reset mails its escalation
+			// to the self-probe. `bd show <assignee>` answers "not found",
+			// exactly as the real binary does when handed a session name
+			// instead of a bead id. A reset mails its escalation
 			// summary, so `mail` is answered.
 			writeExecutable(t, filepath.Join(binDir, "gc"), fmt.Sprintf(`#!/bin/sh
 printf '%%s\n' "$*" >> "$GC_CALL_LOG"
@@ -2767,7 +2769,7 @@ EOF
     fi
     ;;
 esac
-exit 1
+`+bdShowNotFoundStubArm+`exit 1
 `, tt.workID, tt.assignee, tt.workID, tt.workID, tt.assignee))
 
 			env := map[string]string{
@@ -2879,7 +2881,7 @@ EOF
     fi
     ;;
 esac
-exit 1
+`+bdShowNotFoundStubArm+`exit 1
 `)
 
 	env := map[string]string{
@@ -2911,6 +2913,296 @@ exit 1
 	wantStamp := "bd update --set-metadata gc.orphan_sweep_reason=orphan-sweep: reset from assignee gastown.longgone -- no live session matched -- ga-genuinely-dead"
 	if got := countExactLine(nonEmptyLogLines(log), wantStamp); got != 1 {
 		t.Fatalf("cause stamp count = %d, want 1 (%q):\n%s", got, wantStamp, log)
+	}
+}
+
+// orphanSweepSessionLookupGC fakes a city with one in-progress bead, ga-work,
+// claimed by $STUB_ASSIGNEE, which no session list shows. The lookup of the
+// assignee answers with STUB_LOOKUP_STDOUT, STUB_LOOKUP_STDERR and
+// STUB_LOOKUP_EXIT, and records the folder and GC_RIG it ran with in
+// STUB_LOOKUP_SCOPE_LOG.
+const orphanSweepSessionLookupGC = `#!/bin/sh
+printf '%s\n' "$*" >> "$GC_CALL_LOG"
+` + orphanSweepGateStubArm + `case "$1 $2" in
+  "mail send" | "bd update")
+    exit 0
+    ;;
+  "config explain")
+    printf 'Agent: project/worker\n  source: pack\n'
+    exit 0
+    ;;
+  "rig list")
+    printf '{"rigs":[{"name":"hq","hq":true}]}\n'
+    exit 0
+    ;;
+  "session list")
+    printf '{"sessions":[{"id":"keepalive","session_name":"keepalive","closed":false}],"summary":{},"filters":{},"schema_version":"1"}\n'
+    exit 0
+    ;;
+  "bd list")
+    printf '[{"id":"ga-work","status":"in_progress","assignee":"%s"}]\n' "$STUB_ASSIGNEE"
+    exit 0
+    ;;
+  "bd show")
+    if [ "$5" = "ga-work" ]; then
+      printf '[{"id":"ga-work","status":"in_progress","assignee":"%s"}]\n' "$STUB_ASSIGNEE"
+      exit 0
+    fi
+    printf '%s|%s\n' "$(pwd -P)" "${GC_RIG:-}" >> "$STUB_LOOKUP_SCOPE_LOG"
+    if [ -n "$STUB_LOOKUP_STDERR" ]; then printf '%s\n' "$STUB_LOOKUP_STDERR" >&2; fi
+    if [ -n "$STUB_LOOKUP_STDOUT" ]; then printf '%s\n' "$STUB_LOOKUP_STDOUT"; fi
+    exit "$STUB_LOOKUP_EXIT"
+    ;;
+  "bd release-if-current")
+    printf 'released\n'
+    exit 0
+    ;;
+esac
+exit 1
+`
+
+// TestOrphanSweepReleasesOnlyOnClearNotFound pins which answers to the session
+// lookup may cost a holder its claim: only the store's own "this id does not
+// exist". A store that is busy, unreachable or answers something unreadable
+// says nothing about the holder, which may still be running.
+func TestOrphanSweepReleasesOnlyOnClearNotFound(t *testing.T) {
+	const (
+		released     = "orphan-sweep: reset 1 orphaned beads"
+		unverifiable = "orphan-sweep: reset 0 orphaned beads, skipped 1 unverifiable"
+		silent       = ""
+	)
+	const errorJSON = `{"error":"lookup failed"}`
+	tests := []struct {
+		name     string
+		assignee string
+		exit     string
+		stdout   string
+		stderr   string
+		want     string
+		// unreadable is the candidate a kept claim's report names; empty means
+		// the assignee.
+		unreadable string
+	}{
+		{
+			name:   "store answers 503",
+			exit:   "1",
+			stdout: errorJSON,
+			stderr: "Error fetching ho-wisp-abc123: getIssue: bd serve at https://bd.example answered 503 busy: the store is busy",
+			want:   unverifiable,
+		},
+		{
+			name:   "store times out",
+			exit:   "1",
+			stdout: errorJSON,
+			stderr: "Error fetching ho-wisp-abc123: getIssue: context deadline exceeded",
+			want:   unverifiable,
+		},
+		{
+			name:   "store says the id does not exist",
+			exit:   "1",
+			stdout: errorJSON,
+			stderr: "gc bd: answering from the city store\nwarning: a deprecated setting is in use\nIssue ho-wisp-abc123 not found\nHint: use 'bd list' to see available issues",
+			want:   released,
+		},
+		{
+			name:   "session is open",
+			exit:   "0",
+			stdout: `[{"id":"ho-wisp-abc123","status":"open","issue_type":"session"}]`,
+			want:   silent,
+		},
+		{
+			name: "failure without text",
+			exit: "1",
+			want: unverifiable,
+		},
+		{
+			name:   "something else was not found",
+			exit:   "1",
+			stderr: `gc bd: rig "x" not found`,
+			want:   unverifiable,
+		},
+		{
+			name:   "another id was not found",
+			exit:   "1",
+			stderr: "Issue ho-wisp-other not found",
+			want:   unverifiable,
+		},
+		{
+			name:   "the line is only part of a longer one",
+			exit:   "1",
+			stderr: "proxy said: Issue ho-wisp-abc123 not found",
+			want:   unverifiable,
+		},
+		{
+			name:     "the id is text, not a pattern",
+			assignee: "ho-wisp-abc*",
+			exit:     "1",
+			stderr:   "Issue ho-wisp-abc123 not found",
+			want:     unverifiable,
+		},
+		{
+			name: "success without output",
+			exit: "0",
+			want: unverifiable,
+		},
+		{
+			name:   "success with an empty list",
+			exit:   "0",
+			stdout: "[]",
+			want:   unverifiable,
+		},
+		{
+			name:   "success with an error object",
+			exit:   "0",
+			stdout: errorJSON,
+			want:   unverifiable,
+		},
+		{
+			name:     "seat of a configured agent",
+			assignee: "project--worker-pool",
+			exit:     "1",
+			stderr:   "Issue project--worker-pool not found",
+			want:     unverifiable,
+		},
+		{
+			name:     "session id with an mc prefix",
+			assignee: "mc-abc123",
+			exit:     "1",
+			stderr:   "Issue mc-abc123 not found",
+			want:     unverifiable,
+		},
+		{
+			name:       "session id taken from the end of the assignee",
+			assignee:   "project__worker-gc-ho-wisp-abc123",
+			exit:       "1",
+			stderr:     "Issue project__worker-gc-ho-wisp-abc123 not found\nIssue ho-wisp-abc123 not found",
+			want:       unverifiable,
+			unreadable: "ho-wisp-abc123",
+		},
+		{
+			name:   "not found in an empty fallback database",
+			exit:   "1",
+			stderr: "Auto-importing 12 issues into empty database\nIssue ho-wisp-abc123 not found",
+			want:   unverifiable,
+		},
+		{
+			name:   "not found with another exit code",
+			exit:   "4",
+			stderr: "Issue ho-wisp-abc123 not found",
+			want:   unverifiable,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assignee := tt.assignee
+			if assignee == "" {
+				assignee = "ho-wisp-abc123"
+			}
+			unreadable := tt.unreadable
+			if unreadable == "" {
+				unreadable = assignee
+			}
+			cityDir := t.TempDir()
+			binDir := t.TempDir()
+			logDir := t.TempDir()
+			gcLog := filepath.Join(logDir, "gc.log")
+			outcomeFile := filepath.Join(logDir, "outcome.json")
+			writeExecutable(t, filepath.Join(binDir, "gc"), orphanSweepSessionLookupGC)
+
+			out, err := runScriptResult(t, coreScriptPath("orphan-sweep.sh"), map[string]string{
+				"GC_CITY":               cityDir,
+				"GC_CITY_PATH":          cityDir,
+				"GC_CALL_LOG":           gcLog,
+				"GC_ORDER_OUTCOME_FILE": outcomeFile,
+				"STUB_ASSIGNEE":         assignee,
+				"STUB_LOOKUP_EXIT":      tt.exit,
+				"STUB_LOOKUP_STDOUT":    tt.stdout,
+				"STUB_LOOKUP_STDERR":    tt.stderr,
+				"STUB_LOOKUP_SCOPE_LOG": filepath.Join(logDir, "scope.log"),
+				"PATH":                  binDir + string(os.PathListSeparator) + os.Getenv("PATH"),
+			})
+			if err != nil {
+				t.Fatalf("orphan-sweep.sh failed: %v\n%s", err, out)
+			}
+			logData, err := os.ReadFile(gcLog)
+			if err != nil {
+				t.Fatalf("ReadFile(gc log): %v", err)
+			}
+			log := string(logData)
+			if !strings.Contains(log, "bd show --json -- "+assignee+"\n") {
+				t.Fatalf("the holder's session was never looked up:\n%s", log)
+			}
+			if got := strings.TrimSpace(string(out)); got != tt.want {
+				t.Errorf("output = %q, want %q", got, tt.want)
+			}
+			wantRelease := tt.want == released
+			if got := strings.Contains(log, "bd release-if-current ga-work "+assignee); got != wantRelease {
+				t.Errorf("claim released = %v, want %v:\n%s", got, wantRelease, log)
+			}
+			if got := strings.Contains(log, "gc.orphan_sweep_reason="); got != wantRelease {
+				t.Errorf("reset cause recorded = %v, want %v:\n%s", got, wantRelease, log)
+			}
+			outcome, err := os.ReadFile(outcomeFile)
+			if tt.want != unverifiable {
+				if !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("outcome = %s, err = %v; want none", outcome, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("a kept claim declared no outcome: %v", err)
+			}
+			for _, want := range []string{`"partial"`, `"ga-work"`, "could not read " + unreadable} {
+				if !strings.Contains(string(outcome), want) {
+					t.Errorf("outcome = %s, want it to name %s", outcome, want)
+				}
+			}
+		})
+	}
+}
+
+// TestOrphanSweepAsksTheCityStoreAboutSessions pins where the session lookup
+// runs. Session beads live in the city store. gc routes a lookup by the id's
+// prefix, and asks the caller's own surroundings only about a prefix that no
+// store owns; a sweep started from a rig folder, with GC_RIG set, must not take
+// that rig store's truthful "not found" for the end of a session.
+func TestOrphanSweepAsksTheCityStoreAboutSessions(t *testing.T) {
+	cityDir := t.TempDir()
+	rigDir := t.TempDir()
+	binDir := t.TempDir()
+	logDir := t.TempDir()
+	scopeLog := filepath.Join(logDir, "scope.log")
+	writeExecutable(t, filepath.Join(binDir, "gc"), orphanSweepSessionLookupGC)
+
+	out, err := runScriptResultInDir(t, rigDir, coreScriptPath("orphan-sweep.sh"), map[string]string{
+		"GC_CITY":               cityDir,
+		"GC_CITY_PATH":          cityDir,
+		"GC_RIG":                "project",
+		"GC_CALL_LOG":           filepath.Join(logDir, "gc.log"),
+		"STUB_ASSIGNEE":         "ho-wisp-abc123",
+		"STUB_LOOKUP_EXIT":      "1",
+		"STUB_LOOKUP_STDOUT":    "",
+		"STUB_LOOKUP_STDERR":    "Issue ho-wisp-abc123 not found",
+		"STUB_LOOKUP_SCOPE_LOG": scopeLog,
+		"PATH":                  binDir + string(os.PathListSeparator) + os.Getenv("PATH"),
+	})
+	if err != nil {
+		t.Fatalf("orphan-sweep.sh failed: %v\n%s", err, out)
+	}
+
+	scopeData, err := os.ReadFile(scopeLog)
+	if err != nil {
+		t.Fatalf("the holder's session was never looked up: %v\n%s", err, out)
+	}
+	realCityDir, err := filepath.EvalSymlinks(cityDir)
+	if err != nil {
+		t.Fatalf("EvalSymlinks(city): %v", err)
+	}
+	for _, got := range strings.Split(strings.TrimSpace(string(scopeData)), "\n") {
+		if want := realCityDir + "|"; got != want {
+			t.Errorf("session lookup ran with folder|GC_RIG = %q, want %q", got, want)
+		}
 	}
 }
 
@@ -14344,6 +14636,16 @@ FEDERATED_EOF
 fi
 `
 
+// bdShowNotFoundStubArm answers `gc bd show --json -- <id>` the way bd 1.5.1
+// does for an id that does not exist. Put it after the arms for the beads a stub
+// knows. It uses echo, not printf, so it is safe inside fmt.Sprintf stubs.
+const bdShowNotFoundStubArm = `if [ "$1" = "bd" ] && [ "$2" = "show" ]; then
+  echo "Issue $5 not found" >&2
+  echo "Hint: use 'bd list' to see available issues" >&2
+  exit 1
+fi
+`
+
 // orphanSweepSharedRigFakeGC fakes a city that shares the rig store "shared"
 // with a neighboring city (gastownhall/gascity#5955). This city configures
 // gastown.deacon and shared/gastown.polecat; nothing is live. The in-progress
@@ -14431,7 +14733,7 @@ EOF
         printf '[%s]\n' "$row"
         exit 0
       fi
-      exit 1
+` + bdShowNotFoundStubArm + `      exit 1
     fi
     if [ "$2" = "release-if-current" ]; then
       printf '%s\n' "${ORPHAN_SWEEP_RELEASE_OUTPUT:-released}"
