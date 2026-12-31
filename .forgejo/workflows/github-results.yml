@@ -1,0 +1,40 @@
+# Brings the results of the tests on GitHub back here: see "The tests on
+# GitHub" in ../README.md. GitHub never calls us, so it holds no password of
+# ours and doesn't know our address.
+name: Results from GitHub
+
+on:
+  schedule:
+    # Forgejo runs a schedule only from the default branch, which is main.
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: github-results
+  cancel-in-progress: false
+
+jobs:
+  look:
+    name: Look up the results
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["small"]') }}
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+      statuses: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .forgejo/scripts
+      - run: .forgejo/scripts/github-results.sh
+        env:
+          TOKEN: ${{ github.token }}
+          API: ${{ github.server_url }}/api/v1/repos/${{ github.repository }}
+          # Workflow on GitHub = commit status here. The names are those in ci.yml
+          # and heavy.yml.
+          CHECKS: |
+            fork-tests.yml=GitHub / Build, vet and fast tests
+            fork-heavy.yml=heavy-tests
