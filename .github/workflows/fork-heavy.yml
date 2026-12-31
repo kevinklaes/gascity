@@ -1,0 +1,64 @@
+# Owned by the fork kevinklaes/gascity, not by upstream: the suites that are too
+# long for every pull request. Our server pushes a commit to forgejo/heavy at
+# night, and looks up the result afterwards. See fork-tests.yml for the rest.
+# This workflow has no secrets.
+name: Fork heavy tests
+
+on:
+  push:
+    branches: ["forgejo/heavy"]
+
+permissions: {}
+
+concurrency:
+  group: fork-heavy
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  heavy:
+    name: ${{ matrix.part }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    strategy:
+      # One red part doesn't hide what the others would say.
+      fail-fast: false
+      matrix:
+        include:
+          - part: acceptance
+            target: test-acceptance ACCEPTANCE_TIMEOUT=60m ACCEPTANCE_GO_TEST_FLAGS=-p=2
+          - { part: bdstore, target: test-integration-bdstore }
+          - { part: review-basic, target: test-integration-review-formulas-basic }
+          - { part: review-retries, target: test-integration-review-formulas-retries }
+          - { part: review-recovery, target: test-integration-review-formulas-recovery }
+          # The parts of `make test-cmd-gc-process-parallel`.
+          - { part: cmd-gc-process-1, target: test-cmd-gc-process-shard CMD_GC_PROCESS_SHARD=1 }
+          - { part: cmd-gc-process-2, target: test-cmd-gc-process-shard CMD_GC_PROCESS_SHARD=2 }
+          - { part: cmd-gc-process-3, target: test-cmd-gc-process-shard CMD_GC_PROCESS_SHARD=3 }
+          - { part: cmd-gc-process-4, target: test-cmd-gc-process-shard CMD_GC_PROCESS_SHARD=4 }
+          - { part: cmd-gc-process-5, target: test-cmd-gc-process-shard CMD_GC_PROCESS_SHARD=5 }
+          - { part: cmd-gc-process-6, target: test-cmd-gc-process-shard CMD_GC_PROCESS_SHARD=6 }
+          - { part: productmetrics, target: test-productmetrics-testhook }
+    env:
+      # As in fork-tests.yml: two compiles at a time fit in the memory.
+      GOFLAGS: -p=2
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-fork # zizmor: ignore[self-repository]
+
+      - name: Run the tests
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          # Several words: a target and its variables.
+          read -ra target <<<"$TARGET"
+          make "${target[@]}"
