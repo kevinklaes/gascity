@@ -279,6 +279,7 @@ func TestGeneratedOnBootRechecksMetadataOnFilterIgnoringStore(t *testing.T) {
 		ip("ip-foreign", "", map[string]string{"gc.routed_to": mfOther}),
 		ip("ip-owned", "someone", map[string]string{"gc.routed_to": mfTarget}),
 		ip("ip-workflow", "", map[string]string{"gc.run_target": mfTarget, "gc.kind": "workflow"}),
+		ip("ip-routed-root", "", map[string]string{"gc.routed_to": mfTarget, "gc.kind": "workflow"}),
 		ip("ip-foreign-workflow", "", map[string]string{"gc.run_target": mfOther, "gc.kind": "workflow"}),
 		ip("ip-task-run-target", "", map[string]string{"gc.run_target": mfTarget}),
 		ip("ip-unrouted", "", map[string]string{}),
