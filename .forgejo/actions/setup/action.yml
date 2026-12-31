@@ -1,0 +1,42 @@
+# The tools the heavy tests need. The same steps as in ../../workflows/ci.yml,
+# where the comments explain them.
+name: Set up gascity's test tools
+description: Go, the system packages, and dolt and bd at the deps.env pins
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      with:
+        go-version-file: go.mod
+        cache: false
+
+    - name: Install system packages
+      shell: bash
+      run: |
+        set -euo pipefail
+        sudo apt-get -o Acquire::Retries=5 update
+        sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
+          build-essential libicu-dev tini tmux jq lsof attr openssh-client
+
+    - name: Install dolt and bd at the deps.env pins
+      shell: bash
+      run: |
+        set -euo pipefail
+        # shellcheck source=/dev/null
+        source deps.env
+        .github/scripts/install-dolt-archive.sh "$DOLT_VERSION"
+        .github/scripts/install-bd-archive.sh "$BD_VERSION"
+
+    - name: Check the tools the tests look for
+      shell: bash
+      run: |
+        env -i PATH="$PATH" HOME="$HOME" bash -lc '
+          missing=0
+          for tool in go gcc g++ git jq tmux dolt bd lsof flock timeout python3 tini; do
+            if ! command -v "$tool"; then
+              echo "::error::$tool is not on PATH"
+              missing=1
+            fi
+          done
+          exit "$missing"'

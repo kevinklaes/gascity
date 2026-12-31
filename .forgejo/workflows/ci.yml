@@ -1,0 +1,184 @@
+# Fork-owned CI for kevinklaes/gascity on our Forgejo runners.
+# What it runs, why it looks like this and how to move it with a gc upgrade:
+# ../README.md. Upstream's workflows in .github/ stay as they are; Forgejo
+# ignores them on any commit that has .forgejo/workflows.
+name: CI
+
+on:
+  pull_request:
+    # upgrade/**: an upstream release is prepared there, with our patches.
+    # Pushes there run nothing: each pull request into it was tested, and `big`
+    # has one slot for every city.
+    branches: [main, "upgrade/**"]
+  push:
+    branches: [main]
+
+permissions: {}
+
+# A new push to a pull request replaces its older run, which frees the only
+# `big` slot. Every push to main keeps its own result. The group
+# uses the SHA because Forgejo leaves github.run_id empty here.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  go:
+    name: Build, vet and fast tests
+    # Never falls back to `small`: one cmd/gc test build needs more than its
+    # 1.5 GiB.
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON_E2E || '["big"]') }}
+    # Below the runner's own 2-hour limit.
+    timeout-minutes: 110
+    permissions:
+      contents: read
+    env:
+      # Build and vet: two compiles at a time in 5 GiB. The test runner
+      # appends its own -p, which wins there.
+      GOFLAGS: -p=2
+      # One heavy test binary at a time.
+      LOCAL_TEST_JOBS: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      # libicu-dev and a C++ compiler: cgo builds of go-icu-regex and gozstd.
+      # tini: reaps orphans during the tests, see "Fast tests".
+      # The rest: tests skip themselves when one of these is missing.
+      - name: Install system packages
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=5 update
+          sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
+            build-essential libicu-dev tini tmux jq lsof attr openssh-client
+
+      - name: Install dolt and bd at the deps.env pins
+        run: |
+          set -euo pipefail
+          # shellcheck source=/dev/null
+          source deps.env
+          .github/scripts/install-dolt-archive.sh "$DOLT_VERSION"
+          .github/scripts/install-bd-archive.sh "$BD_VERSION"
+
+      # A missing tool would turn into silent skips. Looked up the way
+      # scripts/test-local-parallel starts its jobs: clean env, login shell.
+      - name: Check the tools the tests look for
+        run: |
+          env -i PATH="$PATH" HOME="$HOME" bash -lc '
+            missing=0
+            for tool in go gcc g++ git jq tmux dolt bd lsof flock timeout python3 node tini getfattr ssh; do
+              if ! command -v "$tool"; then
+                echo "::error::$tool is not on PATH"
+                missing=1
+              fi
+            done
+            exit "$missing"'
+
+      - name: Build
+        run: make build
+
+      - name: Vet
+        run: make vet
+
+      # PID 1 in the job container is `sleep`, which never reaps. A killed
+      # orphan would stay a zombie, and tests that wait for its PID to go away
+      # would fail. `tini -s` adopts and reaps orphans instead.
+      # The step gives up before the job does, so that the next steps can still
+      # show where it hung. The runner prints nothing while a test job runs, so
+      # a line every 5 minutes shows what is running and how full memory is.
+      - name: Fast tests
+        timeout-minutes: 90
+        env:
+          # Compiling the cmd/gc test package takes over 6 GiB if the compiler
+          # may, and this job has 5. The limit brings it to about 4.2, and -w
+          # (no debug info) the link from 4.1 to 3.2. The test scripts drop
+          # GOMEMLIMIT itself, but pass GOFLAGS on.
+          GOFLAGS: "-p=2 -ldflags=-w '-toolexec=/usr/bin/env GOMEMLIMIT=3000MiB'"
+        run: |
+          set -euo pipefail
+          logs="$RUNNER_TEMP/fast-logs"
+          mkdir -p "$logs"
+          while sleep 300 >/dev/null 2>&1; do
+            echo "-- $(date -u +%T) memory $(cat /sys/fs/cgroup/memory.current), $(grep full /sys/fs/cgroup/memory.pressure)"
+            ps -eo pid,etime,stat,rss,comm --sort=-rss | head -n 4 || true
+          done &
+          trap 'kill $!' EXIT
+          tini -s -- make test-fast-parallel EXTRA_TEST_ENV="LOCAL_TEST_LOG_DIR=$logs"
+
+      # The test runner prints the first 240 lines of a failed job's log. A
+      # cmd/gc shard starts with about 1,900 test names, so its failure is
+      # never among them. Its last 300 lines can miss it too, so the end of this
+      # step prints every failure with the lines after it. The logs hold bytes
+      # that make grep call them binary, hence -a.
+      - name: Show what failed
+        if: failure()
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          pattern='--- FAIL:|^FAIL|^panic:|^fatal error:|signal: killed|test timed out|harness watchdog'
+          failed=()
+          for log in "$RUNNER_TEMP"/fast-logs/*.log; do
+            grep -aqE -e "$pattern" "$log" || continue
+            failed+=("$log")
+            echo "::group::$(basename "$log"), last 300 lines"
+            tail -n 300 "$log"
+            echo "::endgroup::"
+          done
+          # A job that hung has no failure in its log: show the newest one.
+          if [ "${#failed[@]}" -eq 0 ]; then
+            newest=""
+            for log in "$RUNNER_TEMP"/fast-logs/*.log; do
+              if [ -z "$newest" ] || [ "$log" -nt "$newest" ]; then newest="$log"; fi
+            done
+            if [ -n "$newest" ]; then
+              echo "== $(basename "$newest"), last 100 lines"
+              tail -n 100 "$newest"
+            fi
+            ps -eo pid,ppid,etime,stat,rss,args --sort=-rss | cut -c1-200 | head -n 25 || true
+          fi
+          for log in "${failed[@]}"; do
+            echo "== $(basename "$log")"
+            grep -a -m 100 -A 12 -nE -e "$pattern" "$log" | cut -c1-500
+          done
+
+      - name: Memory used
+        if: always()
+        run: |
+          for f in memory.max memory.peak memory.events; do
+            echo "== $f"
+            cat "/sys/fs/cgroup/$f" || true
+          done
+
+  workflow-check:
+    name: zizmor
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["small"]') }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      ZIZMOR_VERSION: 1.32.0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # By file path: given a directory, zizmor skips .forgejo and audits
+      # upstream's .github instead.
+      - name: Audit our workflows
+        run: |
+          set -euo pipefail
+          venv="$RUNNER_TEMP/zizmor-venv"
+          python3 -m venv "$venv"
+          "$venv/bin/pip" install --disable-pip-version-check --no-input \
+            --only-binary=:all: "zizmor==$ZIZMOR_VERSION"
+          "$venv/bin/zizmor" --offline --min-severity=low -- .forgejo/workflows/*.yml

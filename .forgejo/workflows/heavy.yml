@@ -1,0 +1,168 @@
+# The test suites that are too long for every pull request, at night on the
+# default branch and only if it has changed since the last heavy run.
+# What it runs and how to start it by hand: ../README.md.
+name: Heavy tests
+
+on:
+  schedule:
+    # 09:17 UTC is 02:17 in Phoenix. Forgejo runs a schedule only from the
+    # default branch, which is main.
+    - cron: "17 9 * * *"
+  # By hand: always runs, also on a commit that was tested before.
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: heavy
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  # The result is kept as a commit status with this name. A commit that has one,
+  # green or red, isn't tested again by the schedule.
+  STATUS_CONTEXT: heavy-tests
+
+jobs:
+  changed:
+    name: Has the branch changed?
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["small"]') }}
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      statuses: read
+    outputs:
+      run: ${{ steps.check.outputs.run }}
+    steps:
+      - id: check
+        env:
+          TOKEN: ${{ github.token }}
+          API: ${{ github.server_url }}/api/v1/repos/${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          tested=$(curl -fsS --retry 3 -K <(printf 'header = "Authorization: token %s"\n' "$TOKEN") \
+            "$API/commits/$SHA/statuses?limit=50" |
+            jq -r --arg c "$STATUS_CONTEXT" '[.[] | select(.context == $c)][0].status // "never"')
+          run=true
+          if [ "$EVENT" = schedule ] && [ "$tested" != never ]; then run=false; fi
+          echo "$SHA: tested before: $tested, run now: $run"
+          echo "run=$run" >>"$GITHUB_OUTPUT"
+
+  # One job after the other: `big` has one slot for every city, and between two
+  # jobs another repo's CI gets its turn. A red job doesn't stop the next one.
+  # zizmor wants `$/` for the local action, which is GitHub's own syntax.
+  acceptance:
+    name: Acceptance (Tier A) and bead storage
+    needs: [changed]
+    if: needs.changed.outputs.run == 'true'
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON_E2E || '["big"]') }}
+    timeout-minutes: 80
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.forgejo/actions/setup # zizmor: ignore[self-repository]
+      - name: Acceptance tests (Tier A)
+        run: tini -s -- make test-acceptance ACCEPTANCE_TIMEOUT=30m ACCEPTANCE_GO_TEST_FLAGS=-p=2
+      - name: Bead storage integration tests
+        if: ${{ !cancelled() }}
+        run: tini -s -- make test-integration-bdstore
+
+  review-formulas:
+    name: Review formulas
+    needs: [changed, acceptance]
+    if: always() && needs.changed.outputs.run == 'true'
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON_E2E || '["big"]') }}
+    timeout-minutes: 80
+    permissions:
+      contents: read
+    env:
+      GOFLAGS: -p=2
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.forgejo/actions/setup # zizmor: ignore[self-repository]
+      - name: Review formula integration tests
+        run: tini -s -- make test-integration-review-formulas
+
+  cmd-gc-process:
+    name: cmd/gc with real processes
+    needs: [changed, review-formulas]
+    if: always() && needs.changed.outputs.run == 'true'
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON_E2E || '["big"]') }}
+    # Below the runner's own 2-hour limit.
+    timeout-minutes: 115
+    permissions:
+      contents: read
+    env:
+      LOCAL_TEST_JOBS: "1"
+      # The memory limit for compiling cmd/gc's tests: see "Fast tests" in ci.yml.
+      GOFLAGS: "-p=2 -ldflags=-w '-toolexec=/usr/bin/env GOMEMLIMIT=3000MiB'"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.forgejo/actions/setup # zizmor: ignore[self-repository]
+      # Six shards, one at a time. It gives up before the job does, so that the
+      # next step can still show where it hung.
+      - name: cmd/gc process tests
+        timeout-minutes: 100
+        run: |
+          set -euo pipefail
+          logs="$RUNNER_TEMP/heavy-logs"
+          mkdir -p "$logs"
+          tini -s -- env LOCAL_TEST_LOG_DIR="$logs" make test-cmd-gc-process-parallel
+      - name: Show what failed
+        if: failure()
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          pattern='--- FAIL:|^FAIL|^panic:|^fatal error:|signal: killed|test timed out|harness watchdog'
+          for log in "$RUNNER_TEMP"/heavy-logs/*.log; do
+            echo "== $(basename "$log")"
+            grep -a -m 100 -A 12 -nE -e "$pattern" "$log" | cut -c1-500 || tail -n 5 "$log"
+          done
+      - name: Memory used
+        if: always()
+        run: |
+          for f in memory.max memory.peak memory.events; do
+            echo "== $f"
+            cat "/sys/fs/cgroup/$f" || true
+          done
+
+  record:
+    name: Record the result
+    needs: [changed, acceptance, review-formulas, cmd-gc-process]
+    if: always() && needs.changed.outputs.run == 'true'
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["small"]') }}
+    timeout-minutes: 5
+    permissions:
+      statuses: write
+    steps:
+      - env:
+          TOKEN: ${{ github.token }}
+          API: ${{ github.server_url }}/api/v1/repos/${{ github.repository }}
+          SHA: ${{ github.sha }}
+          RESULTS: ${{ needs.acceptance.result }} ${{ needs.review-formulas.result }} ${{ needs.cmd-gc-process.result }}
+        run: |
+          set -euo pipefail
+          echo "acceptance, review-formulas, cmd-gc-process: $RESULTS"
+          case "$RESULTS" in
+            "success success success") state=success ;;
+            # Stopped by hand: no result, so the next night tries again.
+            *cancelled*) echo "cancelled, nothing recorded"; exit 0 ;;
+            *) state=failure ;;
+          esac
+          jq -n --arg s "$state" --arg c "$STATUS_CONTEXT" --arg d "$RESULTS" \
+            '{state: $s, context: $c, description: $d}' |
+            curl -fsS --retry 3 -K <(printf 'header = "Authorization: token %s"\n' "$TOKEN") \
+              -H 'Content-Type: application/json' --data-binary @- -o /dev/null "$API/statuses/$SHA"
+          echo "recorded $state for $SHA"
