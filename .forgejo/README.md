@@ -8,8 +8,9 @@ the branch `upstream-main`; nothing runs there.
 
 ## What runs
 
-`workflows/ci.yml` runs on every pull request to `main` and on every push
-to it. There is no path filter, so every pull request gets a result.
+`workflows/ci.yml` runs on every pull request to `main` or to a branch
+`upgrade/**`, where the next upstream release is prepared, and on every push to
+`main`. There is no path filter, so every pull request gets a result.
 
 | Job | What it does | Runner |
 | --- | --- | --- |

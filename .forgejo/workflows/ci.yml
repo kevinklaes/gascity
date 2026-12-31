@@ -6,7 +6,10 @@ name: CI
 
 on:
   pull_request:
-    branches: [main]
+    # upgrade/**: an upstream release is prepared there, with our patches.
+    # Pushes there run nothing: each pull request into it was tested, and `big`
+    # has one slot for every city.
+    branches: [main, "upgrade/**"]
   push:
     branches: [main]
 
