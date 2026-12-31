@@ -37,8 +37,8 @@ jobs:
     permissions:
       contents: read
     env:
-      # Build and vet: two compiles at a time in 5 GiB. The test runner
-      # appends its own -p, which wins there.
+      # Build: two compiles at a time in 5 GiB. Vet sets its own. The test
+      # runner appends its own -p, which wins there.
       GOFLAGS: -p=2
       # One heavy test binary at a time.
       LOCAL_TEST_JOBS: "1"
@@ -89,6 +89,12 @@ jobs:
 
       # Not `make vet`: since 1.6 that needs Bazel, which our runners don't have.
       - name: Vet
+        env:
+          # Vetting the cmd/gc test package takes 3.7 GiB, and a second process
+          # next to it was too much for this job's 5. The limit brings it to 3.0
+          # at the same speed, and -p=1 keeps it alone.
+          GOFLAGS: -p=1
+          GOMEMLIMIT: 3000MiB
         run: make vet-go
 
       # PID 1 in the job container is `sleep`, which never reaps. A killed

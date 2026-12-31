@@ -110,6 +110,10 @@ Compiling the `cmd/gc` test package is the peak. Without a limit it takes over
 gives the Go build tools a memory limit through `GOFLAGS`. If that package
 outgrows the limit, the runner needs more memory.
 
+Vetting that package is next: 3.7 GiB for one process (measured on macOS with
+1.6.1). The step "Vet" therefore has a memory limit too, and runs one process at
+a time.
+
 Agents can read the log with `bin/forgejo-ci-log` from the aurora repo.
 
 ## Tests that don't run here
