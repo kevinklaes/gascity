@@ -2014,6 +2014,7 @@ go_test(
         "hook_claim_class_fanout_test.go",
         "hook_claim_done_workflow_split_test.go",
         "hook_claim_drain_reason_schema_test.go",
+        "hook_claim_drained_input_test.go",
         "hook_claim_failure_honesty_test.go",
         "hook_claim_input_purge_test.go",
         "hook_claim_legacy_restamp_test.go",
