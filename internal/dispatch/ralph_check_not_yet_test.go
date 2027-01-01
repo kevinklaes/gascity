@@ -178,6 +178,30 @@ func TestProcessRalphControlNotYetSpendsNothing(t *testing.T) {
 	}
 }
 
+// TestProcessRalphControlNotYetCopiesChangedMetadata covers a control that
+// still carries the values of an earlier iteration: no key is missing, so only
+// the differing value can cause the copy.
+func TestProcessRalphControlNotYetCopiesChangedMetadata(t *testing.T) {
+	t.Parallel()
+	cityPath := t.TempDir()
+	loop := newNotYetLoop(t, writeCheckScript(t, cityPath, "wait.sh", notYetUntilReadyScript))
+	if err := loop.mem.SetMetadataBatch(loop.control.ID, map[string]string{
+		"review.verdict": "iterate",
+		"review.note":    "",
+	}); err != nil {
+		t.Fatalf("setting the earlier iteration's metadata: %v", err)
+	}
+
+	askNotYet(t, loop.store, loop.control.ID, cityPath)
+
+	if got := mustGet(t, loop.mem, loop.control.ID).Metadata["review.verdict"]; got != "approved" {
+		t.Errorf("review.verdict on the control = %q, want the new iteration's value", got)
+	}
+	if loop.store.writes != 1 {
+		t.Errorf("writes = %d, want 1; ops: %v", loop.store.writes, loop.store.ops)
+	}
+}
+
 // TestProcessRalphControlNotYetWinsOverInfraMarker pins that the exit status is
 // read before stderr is searched for infrastructure strings.
 func TestProcessRalphControlNotYetWinsOverInfraMarker(t *testing.T) {
