@@ -152,3 +152,39 @@ func TestIsGateConfigError(t *testing.T) {
 		t.Fatalf("ClassifyInfraBlind treated exit 78 as blind (reason %q)", reason)
 	}
 }
+
+func TestIsGateNotYet(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name   string
+		result GateResult
+		want   bool
+	}{
+		{name: "exit 118", result: GateResult{Outcome: GateFail, ExitCode: exitCode(118)}, want: true},
+		{
+			name:   "exit 118 wins over an infrastructure string on stderr",
+			result: GateResult{Outcome: GateFail, ExitCode: exitCode(GateNotYetExitCode), Stderr: "Access denied for user 'root'"},
+			want:   true,
+		},
+		{name: "pass", result: GateResult{Outcome: GatePass, ExitCode: exitCode(0)}},
+		{name: "ordinary failure", result: GateResult{Outcome: GateFail, ExitCode: exitCode(1)}},
+		{name: "infrastructure exit code", result: GateResult{Outcome: GateFail, ExitCode: exitCode(GateInfraExitCode)}},
+		{name: "configuration exit code", result: GateResult{Outcome: GateFail, ExitCode: exitCode(GateConfigExitCode)}},
+		{name: "one below", result: GateResult{Outcome: GateFail, ExitCode: exitCode(117)}},
+		{name: "one above", result: GateResult{Outcome: GateFail, ExitCode: exitCode(119)}},
+		{name: "killed by a signal", result: GateResult{Outcome: GateFail, ExitCode: exitCode(-1)}},
+		{name: "timeout with a stale 118", result: GateResult{Outcome: GateTimeout, ExitCode: exitCode(GateNotYetExitCode)}},
+		{name: "failed start with a stale 118", result: GateResult{Outcome: GateError, ExitCode: exitCode(GateNotYetExitCode)}},
+		{name: "failure without a code", result: GateResult{Outcome: GateFail}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := IsGateNotYet(tc.result); got != tc.want {
+				t.Fatalf("IsGateNotYet = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
