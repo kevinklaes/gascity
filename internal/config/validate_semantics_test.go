@@ -295,3 +295,33 @@ func TestValidateAgentsPromptFlagWithFlagModeOK(t *testing.T) {
 		t.Errorf("should be valid: %v", err)
 	}
 }
+
+func TestValidateSemanticsStoreAlertTo(t *testing.T) {
+	cfg, err := Parse([]byte(`
+[workspace]
+name = "alpha"
+
+[daemon]
+store_alert_to = "lead"
+
+[[agent]]
+name = "lead"
+
+[[named_session]]
+template = "lead"
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := ValidateSemantics(cfg, "city.toml"); len(got) != 0 {
+		t.Errorf("warnings for a configured session = %q", got)
+	}
+	cfg.Daemon.StoreAlertTo = "nobody"
+	if got := ValidateSemantics(cfg, "city.toml"); len(got) != 1 || !strings.Contains(got[0], `store_alert_to "nobody" is not a configured named session`) {
+		t.Errorf("warnings for an unknown session = %q, want one", got)
+	}
+	cfg.Daemon.StoreAlertTo = ""
+	if got := ValidateSemantics(cfg, "city.toml"); len(got) != 0 {
+		t.Errorf("warnings without the setting = %q", got)
+	}
+}
