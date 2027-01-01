@@ -563,13 +563,13 @@ const (
 	// Store-health events. Payloads and the degradation classes live in
 	// storehealth_payloads.go.
 	//
-	// StoreDegraded fires when the store health patrol trips a scope after
-	// a confirmed two-probe divergence (or a persistent write-path
-	// rejection). Its payload carries the degradation class, so subscribers
-	// can tell a wedged transport from a backend fault.
+	// StoreDegraded fires when a scope's bead store has answered no full scan
+	// of its cache for five minutes, or when its city hasn't got past starting
+	// its stores for as long. The supervisor records it once per outage, with
+	// the class backend and the last error as the reason.
 	StoreDegraded = "store.degraded"
-	// StoreRecovered fires when a previously degraded scope's routed probe
-	// passes again.
+	// StoreRecovered fires when a store that StoreDegraded was recorded for
+	// answers a full scan again. The event's message says after how long.
 	StoreRecovered = "store.recovered"
 	// StoreProbeFailed fires for a single failed patrol probe before the
 	// consecutive-failure threshold is reached. It is the per-cycle
