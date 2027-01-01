@@ -114,6 +114,12 @@ type controllerState struct {
 	beadStores    map[string]beads.Store
 	rigStoresGen  uint64      // names beadStores for the store epoch; bumped wherever beadStores is replaced
 	cityBeadStore beads.Store // city-level store for session beads
+	// rigReopenSlots holds a chan struct{} of capacity 1 per scope root: the
+	// one try at a time to open that rig's store (rig_store_reopen.go).
+	rigReopenSlots sync.Map
+	// reopenedRigs names the rigs whose store was opened again since the last
+	// convergence tick (followReopenedRigStores). Guarded by mu.
+	reopenedRigs []string
 	// stores is the class handles over cityBeadStore and storageRoutes,
 	// re-minted when they change (city_stores.go).
 	stores storesEpochCache
@@ -412,6 +418,7 @@ func newControllerStateWithRoutes(
 	}
 	cs.preflightConditionalWrites()
 	cs.storeMetadataSignature = storeMetadataSignature(cityPath, cfg)
+	cs.startRigStoreReopens()
 	return cs
 }
 
@@ -557,17 +564,22 @@ func (cs *controllerState) buildStores(cfg *config.City) map[string]beads.Store 
 			continue
 		}
 		store = cs.openRigStore(scopeProvider, rig.Name, scopeRoot, rig.EffectivePrefix(), cfg)
-		feed := cs.ledgerFeedRequest(cfg, ledgerFeedRigScope(rig.Name), cs.rigScopeGate(rig.Name))
-		refresh := rigStoreBackgroundRefresh(suspState, rig)
-		opts := []beads.CachingStoreOption{cs.rigReconcileGate(rig.Name)}
-		if refresh {
-			// A suspended rig's cache has no loop that would forget an old
-			// failure, and would pass it on when the rig is resumed.
-			opts = append(opts, inheritedSilence(cs.currentRigStore(rig.Name)))
-		}
-		stores[rig.Name] = wrapWithCachingStoreFeed(cs.cacheCtx, store, cs.eventProv, refresh, feed, opts...)
+		stores[rig.Name] = cs.wrapRigStore(cfg, rig.Name, store, rigStoreBackgroundRefresh(suspState, rig))
 	}
 	return stores
+}
+
+// wrapRigStore builds the cache over a rig's opened store. With refresh, it
+// reads the store before it returns (wrapWithCachingStoreFeed).
+func (cs *controllerState) wrapRigStore(cfg *config.City, rigName string, store beads.Store, refresh bool) beads.Store {
+	feed := cs.ledgerFeedRequest(cfg, ledgerFeedRigScope(rigName), cs.rigScopeGate(rigName))
+	opts := []beads.CachingStoreOption{cs.rigReconcileGate(rigName)}
+	if refresh {
+		// A suspended rig's cache has no loop that would forget an old
+		// failure, and would pass it on when the rig is resumed.
+		opts = append(opts, inheritedSilence(cs.currentRigStore(rigName)))
+	}
+	return wrapWithCachingStoreFeed(cs.cacheCtx, store, cs.eventProv, refresh, feed, opts...)
 }
 
 // inheritedSilence starts a new cache with the silence of the store it
@@ -1835,6 +1847,7 @@ func (cs *controllerState) update(cfg *config.City, sp runtime.Provider) {
 	for _, request := range closeRequests {
 		request.schedule()
 	}
+	cs.startRigStoreReopens()
 }
 
 // beadStoreCloseRequest closes one retired bead store handle. update builds
@@ -2085,25 +2098,24 @@ func (cs *controllerState) noteRolloutDrift(next *config.City) {
 // once-latched degrade surface. Reads stay functional either way — fenced
 // writes fail closed per-operation, which is the contract.
 func (cs *controllerState) preflightConditionalWrites() {
-	if cs.rolloutFlags.BeadsConditionalWrites() != rollout.Require {
-		return
-	}
-	probe := func(name string, store beads.Store) {
-		if store == nil {
-			return
-		}
-		if _, _, err := beads.ResolveConditionalWriter(store); err != nil {
-			cs.rolloutWarnf("api: rollout: ERROR: conditional_writes=require but store %s cannot fence: %v\n", name, err)
-		}
-	}
 	for rigName, store := range cs.beadStores {
-		probe("rig/"+rigName, store)
+		cs.warnUnfencedStore("rig/"+rigName, store)
 	}
-	probe("city", cs.cityBeadStore)
+	cs.warnUnfencedStore("city", cs.cityBeadStore)
 	// A split city's relocated classes share one binding engine; probe it
 	// once, not once per class it serves.
 	for _, store := range cs.storageRoutes.distinctEngines() {
-		probe("binding/"+cs.storageRoutes.binding, store)
+		cs.warnUnfencedStore("binding/"+cs.storageRoutes.binding, store)
+	}
+}
+
+// warnUnfencedStore logs, under require, that a store can't fence its writes.
+func (cs *controllerState) warnUnfencedStore(name string, store beads.Store) {
+	if store == nil || cs.rolloutFlags.BeadsConditionalWrites() != rollout.Require {
+		return
+	}
+	if _, _, err := beads.ResolveConditionalWriter(store); err != nil {
+		cs.rolloutWarnf("api: rollout: ERROR: conditional_writes=require but store %s cannot fence: %v\n", name, err)
 	}
 }
 

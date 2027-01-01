@@ -116,10 +116,12 @@ func (cr *CityRuntime) freshness() *configFreshness {
 // began during the read (configFreshness). The check spans the store reads as
 // well as the leg assembly. A change that begins mid-read may publish a
 // different set of stores and close the ones the legs are reading
-// (controllerStateStoreCloseDelay); every store swap happens inside such a
-// change, so a read one overlapped is refused, whatever the closed stores
-// returned. Each leg is read bound to ctx as far as its store allows
-// (readyLegsBoundTo).
+// (controllerStateStoreCloseDelay); every swap of a store that answers happens
+// inside such a change, so a read one overlapped is refused, whatever the
+// closed stores returned. The one swap outside a change replaces a rig store
+// that never opened (rig_store_reopen.go), whose every read is its open's error
+// before and after it is closed. Each leg is read bound to ctx as far as its
+// store allows (readyLegsBoundTo).
 //
 // configDirty is not a reason to refuse. It records that a reload is due, for
 // instance after the config watcher has seen a file change, after `gc reload`,
