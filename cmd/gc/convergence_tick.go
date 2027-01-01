@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os/user"
 	"sort"
 	"strings"
@@ -174,6 +175,32 @@ func (cr *CityRuntime) rebuildConvergenceHandler() {
 	cr.convScopesMu.Unlock()
 }
 
+// followReopenedRigStores gives the rigs whose store was opened again outside a
+// reload (rig_store_reopen.go) a scope over the new store, which the next
+// convergenceTickScope reconciles. The other scopes stay as they are. It runs
+// on the tick, like every write of convScopes after the start.
+func (cr *CityRuntime) followReopenedRigStores() {
+	if cr.cs == nil {
+		return
+	}
+	rigs := cr.cs.takeReopenedRigs()
+	if len(rigs) == 0 {
+		return
+	}
+	built := cr.buildConvergenceScopes()
+	scopes := maps.Clone(cr.convScopes)
+	for _, rig := range rigs {
+		// A rig that a reload removed since then has none.
+		if scope := built[rig]; scope != nil {
+			scope.needsStartupReconcile = true
+			scopes[rig] = scope
+		}
+	}
+	cr.convScopesMu.Lock()
+	cr.convScopes = scopes
+	cr.convScopesMu.Unlock()
+}
+
 // newConvergenceScope wires a store adapter and convergence handler for a
 // single bead store. Each rig scope resolves formulas through that rig's
 // formula search paths so rig-local formulas are honored.
@@ -288,6 +315,7 @@ func (cr *CityRuntime) convergenceTick(ctx context.Context) {
 	if cr.convScopes == nil || cr.convergenceReqCh == nil {
 		return
 	}
+	cr.followReopenedRigStores()
 	// A suspended rig's loops wait for it to resume: reading its store would
 	// restart the bd proxy suspension retired.
 	suspendedRigs := buildEffectiveSuspendedRigNames(cr.cfg, loadSuspensionStateBestEffort(cr.cityPath))

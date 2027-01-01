@@ -24,6 +24,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beads/splittest"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/events"
+	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/storeref"
 )
 
@@ -722,4 +723,45 @@ func TestRigStoreReopenLog(t *testing.T) {
 	if !slices.Equal(got, want) {
 		t.Fatalf("log:\n  %s\nwant:\n  %s", strings.Join(got, "\n  "), strings.Join(want, "\n  "))
 	}
+}
+
+// TestConvergenceFollowsAReopenedRigStore: the scope of a rig whose store was
+// opened again gets that store, and the others stay as they are.
+func TestConvergenceFollowsAReopenedRigStore(t *testing.T) {
+	c := newReopenCity(t, "orchard", "meadow")
+	c.servers["orchard"].down = errRigBusy
+	c.run(func(t *testing.T) {
+		cr := &CityRuntime{
+			cityPath: c.cityPath, cityName: c.cityName, cfg: c.cfg, cs: c.controllerState,
+			rec: events.Discard, sp: runtime.NewFake(), stdout: io.Discard, stderr: io.Discard,
+			convergenceReqCh: make(chan convergenceRequest, 1),
+		}
+		cr.initConvergenceHandler()
+		cr.convergenceStartupReconcile(c.ctx)
+		before := cr.convScopes
+		if scope := before["orchard"]; scope == nil || !scope.needsStartupReconcile {
+			t.Fatalf("scope of a rig without its store = %+v, want one that isn't reconciled", scope)
+		}
+
+		c.servers["orchard"].set(nil)
+		pass(rigReopenMaxPause)
+		cr.convergenceTick(c.ctx)
+		after := cr.convScopes
+		scope := after["orchard"]
+		if !beads.SameStore(scope.store, c.currentRigStore("orchard")) || c.isFailed("orchard") {
+			t.Fatal("the scope doesn't have the new store")
+		}
+		if scope.needsStartupReconcile || scope.adapter.activeIndex == nil {
+			t.Error("the tick didn't reconcile the new scope")
+		}
+		for _, rig := range []string{"", "meadow"} {
+			if after[rig] == nil || after[rig] != before[rig] {
+				t.Errorf("the scope of %q was replaced", rig)
+			}
+		}
+		cr.convergenceTick(c.ctx)
+		if cr.convScopes["orchard"] != scope {
+			t.Error("a later tick replaced the scope again")
+		}
+	})
 }

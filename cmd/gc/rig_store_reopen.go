@@ -201,6 +201,7 @@ func (cs *controllerState) publishReopenedRigStore(r rigReopen, store beads.Stor
 	stores[name] = store
 	cs.beadStores = stores
 	cs.rigStoresGen++
+	cs.reopenedRigs = append(cs.reopenedRigs, name)
 	key, _ := storePointerKey(r.failed)
 	retired := newBeadStoreCloseRequest("rig bead store "+name, func() error { return closeBeadStoreHandle(r.failed) }, r.failed, key)
 	retired.untrackRetiring = trackRetiringBeadStoreHandle(cs, retired.reconciler)
@@ -215,4 +216,14 @@ func (cs *controllerState) publishReopenedRigStore(r rigReopen, store beads.Stor
 		wake.OnEventGap()
 	}
 	return rigReopenWanted
+}
+
+// takeReopenedRigs returns the rigs whose store was opened again since the
+// last call.
+func (cs *controllerState) takeReopenedRigs() []string {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	rigs := cs.reopenedRigs
+	cs.reopenedRigs = nil
+	return rigs
 }

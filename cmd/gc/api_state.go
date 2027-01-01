@@ -117,6 +117,9 @@ type controllerState struct {
 	// rigReopenSlots holds a chan struct{} of capacity 1 per scope root: the
 	// one try at a time to open that rig's store (rig_store_reopen.go).
 	rigReopenSlots sync.Map
+	// reopenedRigs names the rigs whose store was opened again since the last
+	// convergence tick (followReopenedRigStores). Guarded by mu.
+	reopenedRigs []string
 	// stores is the class handles over cityBeadStore and storageRoutes,
 	// re-minted when they change (city_stores.go).
 	stores storesEpochCache
