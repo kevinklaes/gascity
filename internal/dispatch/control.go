@@ -293,9 +293,10 @@ func evaluateRetryAttempt(store beads.GraphStore, bead, attempt beads.Bead, _ in
 // ralph control, reloads the control so the check sees the updated values, and
 // runs the check script. An iteration that failed hard closes the control as a
 // hard failure without running the check; a GatePass closes the control; a
-// run without a verdict re-runs the check attempt-free while the
-// infrastructure budget lasts (spendCheckInfraRetry); anything else spawns the
-// next iteration or exhausts.
+// "not yet" answer (exit 118) returns a CheckNotYetError, which leaves the
+// control open and spends nothing; a run without a verdict re-runs the check
+// attempt-free while the infrastructure budget lasts (spendCheckInfraRetry);
+// anything else spawns the next iteration or exhausts.
 func evaluateRalphIteration(store beads.GraphStore, bead, iteration beads.Bead, iterationNum int, opts ProcessOptions) (attemptEvaluation, error) {
 	// The iteration boundary is a gate: no verdict — and no next iteration —
 	// until every member of this iteration has stopped. A closed body is not
@@ -328,9 +329,13 @@ func evaluateRalphIteration(store beads.GraphStore, bead, iteration beads.Bead, 
 	// Propagate non-gc metadata from the iteration to the ralph control BEFORE
 	// running the check. This makes the iteration's output (e.g.,
 	// review.verdict) visible on the ralph bead for check scripts that read
-	// $GC_BEAD_ID metadata, and keeps it as diagnostics on a hard failure.
-	if err := propagateRetrySubjectMetadata(store, bead.ID, iteration); err != nil {
-		return attemptEvaluation{}, fmt.Errorf("%s: propagating iteration metadata: %w", bead.ID, err)
+	// $GC_BEAD_ID metadata, and keeps it as diagnostics on a hard failure. A
+	// check that is asked again about the same iteration finds the values
+	// already there and writes nothing.
+	if !hasNonGCMetadataOf(bead, iteration) {
+		if err := propagateRetrySubjectMetadata(store, bead.ID, iteration); err != nil {
+			return attemptEvaluation{}, fmt.Errorf("%s: propagating iteration metadata: %w", bead.ID, err)
+		}
 	}
 	culprit, hard, err := ralphIterationHardFailure(store, bead, iteration, opts)
 	if err != nil {
@@ -378,6 +383,21 @@ func evaluateRalphIteration(store beads.GraphStore, bead, iteration beads.Bead, 
 		eval.disposition = attemptContinue
 	}
 	return eval, nil
+}
+
+// hasNonGCMetadataOf reports whether control already carries every non-gc
+// metadata pair of iteration, the pairs propagateRetrySubjectMetadata copies. A
+// missing key differs from an empty value.
+func hasNonGCMetadataOf(control, iteration beads.Bead) bool {
+	for key, want := range iteration.Metadata {
+		if key == "" || strings.HasPrefix(key, beadmeta.Namespace) {
+			continue
+		}
+		if got, ok := control.Metadata[key]; !ok || got != want {
+			return false
+		}
+	}
+	return true
 }
 
 // ralphIterationLiveMembers returns the work members of a ralph iteration

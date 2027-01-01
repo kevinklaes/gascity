@@ -41,6 +41,27 @@ func IsGateConfigError(result GateResult) bool {
 	return result.Outcome == GateFail && result.ExitCode != nil && *result.ExitCode == GateConfigExitCode
 }
 
+// GateNotYetExitCode is the exit status a check command uses to say "I ran, and
+// there is no answer so far: ask me again later". It is neither a pass nor a
+// failure, so the dispatcher spends no attempt and no budget on it, however
+// often it comes. A check that depends on something slow asks once and exits
+// with it instead of waiting in the foreground; its deadline is its own.
+//
+// The number is chosen so that nothing returns it by accident. It lies outside
+// sysexits.h (64 to 78), the codes curl uses, and the range from 123 up that
+// xargs, timeout, shells and signals use. As with 75 and 78, the script opts in
+// by exiting with the code; no Go code inspects what it was checking.
+const GateNotYetExitCode = 118
+
+// IsGateNotYet reports whether a gate command that ran to completion answered,
+// by exiting GateNotYetExitCode, that it has no answer so far. Only a GateFail
+// carrying exit code 118 qualifies. Callers that honor the answer must test for
+// it before ClassifyInfraBlind: the status the script chose wins over any string
+// on stderr.
+func IsGateNotYet(result GateResult) bool {
+	return result.Outcome == GateFail && result.ExitCode != nil && *result.ExitCode == GateNotYetExitCode
+}
+
 // gateInfraMarkers are the failure strings Gas City's own tools print when a
 // read cannot see its infrastructure. They are a defense-in-depth layer under
 // GateInfraExitCode, for gate commands that simply propagate `gc`/`bd` output

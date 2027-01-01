@@ -206,6 +206,28 @@ func (e *UnlaunchableCheckError) Error() string { return e.err.Error() }
 // the underlying resolution error.
 func (e *UnlaunchableCheckError) Unwrap() error { return e.err }
 
+// CheckNotYetError reports that a control's check ran and answered "not yet"
+// (convergence.GateNotYetExitCode). Nothing was recorded for that answer. It is
+// ordinary pending work, never ErrControlDriftPending: nobody has to repair
+// anything. A caller that only knows "retry later" needs no special case, and a
+// serve loop can use it to set the check aside for a while.
+type CheckNotYetError struct {
+	// BeadID is the control bead whose check answered.
+	BeadID string
+	// Iteration is the iteration the check was asked about.
+	Iteration int
+	// Stderr is the check's stderr, clipped for tracing.
+	Stderr string
+}
+
+// Error names the control bead and the iteration.
+func (e *CheckNotYetError) Error() string {
+	return fmt.Sprintf("%s: check for iteration %d answered not yet", e.BeadID, e.Iteration)
+}
+
+// Unwrap returns ErrControlPending.
+func (e *CheckNotYetError) Unwrap() error { return ErrControlPending }
+
 // ErrControlGraphMalformed reports that a control bead refers to graph state
 // that cannot become valid by waiting.
 var ErrControlGraphMalformed = errors.New("workflow control graph malformed")

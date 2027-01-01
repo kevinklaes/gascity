@@ -76,6 +76,7 @@ go_test(
         "ralph_check_config_test.go",
         "ralph_check_infra_blind_test.go",
         "ralph_check_infra_retry_test.go",
+        "ralph_check_not_yet_test.go",
         "ralph_check_unlaunchable_test.go",
         "ralph_hard_fail_test.go",
         "ralph_iteration_drain_test.go",

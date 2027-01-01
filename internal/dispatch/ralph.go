@@ -35,7 +35,9 @@ import (
 // perpetual timeout, exit 75 forever) still terminates the workflow instead of
 // pending forever; an unlaunchable script, or one that exits 78 to say it
 // cannot run in this environment, never reaches this budget and is held open
-// on the drift-pending lane instead (see runRalphCheck).
+// on the drift-pending lane instead (see runRalphCheck). A script that exits
+// 118 to say it has no answer so far never reaches this budget either: it is
+// asked again for as long as it says so, and gc sets no limit on that.
 //
 // Which outcomes charge the budget differs by lane, because GateError means
 // different things there. The kind=check lane (processRalphCheck) charges
@@ -441,6 +443,17 @@ func runRalphCheck(store beads.GraphStore, bead, subject beads.Bead, attempt int
 			bead.ID, convergence.GateConfigExitCode, traceClipString(result.Stderr, traceCheckOutputCap))
 		return convergence.GateResult{}, fmt.Errorf("%w: %s: check exited %d (EX_CONFIG): %s (the step stays open until the check's environment is fixed)",
 			ErrControlDriftPending, bead.ID, convergence.GateConfigExitCode, gateConfigReason(result.Stderr))
+	}
+	if convergence.IsGateNotYet(result) {
+		// The script ran and has no answer so far (exit 118). Like the hold
+		// above, this returns before anything is recorded and before either
+		// caller searches stderr for infrastructure strings. Unlike it, nothing
+		// needs repair, so it is plain pending work.
+		return convergence.GateResult{}, &CheckNotYetError{
+			BeadID:    bead.ID,
+			Iteration: attempt,
+			Stderr:    traceClipString(result.Stderr, traceCheckOutputCap),
+		}
 	}
 	return result, nil
 }
