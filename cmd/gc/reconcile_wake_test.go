@@ -262,6 +262,12 @@ var wakeSources = []wakeSource{
 		after:  func(w *controllerWake, _ wakeInput) { w.OnEventGap() },
 	},
 	{
+		site:   "rig_store_reopen.go:publishReopenedRigStore",
+		call:   "OnEventGap()",
+		before: func(_, _ chan<- struct{}, _ wakeInput) {}, // new: no legacy send
+		after:  func(w *controllerWake, _ wakeInput) { w.OnEventGap() },
+	},
+	{
 		site:   "controller.go:handleControllerConn",
 		call:   "Enqueue(wakeReasonSocket, key)",
 		inputs: keyedWakeInputs(),

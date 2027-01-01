@@ -114,6 +114,9 @@ type controllerState struct {
 	beadStores    map[string]beads.Store
 	rigStoresGen  uint64      // names beadStores for the store epoch; bumped wherever beadStores is replaced
 	cityBeadStore beads.Store // city-level store for session beads
+	// rigReopenSlots holds a chan struct{} of capacity 1 per scope root: the
+	// one try at a time to open that rig's store (rig_store_reopen.go).
+	rigReopenSlots sync.Map
 	// stores is the class handles over cityBeadStore and storageRoutes,
 	// re-minted when they change (city_stores.go).
 	stores storesEpochCache
@@ -412,6 +415,7 @@ func newControllerStateWithRoutes(
 	}
 	cs.preflightConditionalWrites()
 	cs.storeMetadataSignature = storeMetadataSignature(cityPath, cfg)
+	cs.startRigStoreReopens()
 	return cs
 }
 
@@ -1840,6 +1844,7 @@ func (cs *controllerState) update(cfg *config.City, sp runtime.Provider) {
 	for _, request := range closeRequests {
 		request.schedule()
 	}
+	cs.startRigStoreReopens()
 }
 
 // beadStoreCloseRequest closes one retired bead store handle. update builds
