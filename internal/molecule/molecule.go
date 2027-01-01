@@ -926,6 +926,14 @@ func Instantiate(ctx context.Context, store beads.MoleculeTarget, recipe *formul
 		}
 	}
 
+	return instantiateSequential(store, recipe, opts, inPlaceOfGraphApply)
+}
+
+// instantiateSequential creates the recipe's beads one at a time and wires
+// them afterwards. inPlaceOfGraphApply says that the store's backend refused a
+// graph apply as unsupported: the ownership edges of its plan are then wired
+// too, and a partial failure is rolled back.
+func instantiateSequential(store beads.MoleculeTarget, recipe *formula.Recipe, opts Options, inPlaceOfGraphApply bool) (*Result, error) {
 	// Merge variable defaults from recipe with caller-provided vars.
 	vars := applyVarDefaults(opts.Vars, recipe.Vars)
 	priorityOverride := clonePriority(opts.PriorityOverride)
