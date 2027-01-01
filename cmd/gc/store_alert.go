@@ -104,6 +104,7 @@ type storeAlertCity struct {
 
 // storeAlertStore is one look at a store's cache.
 type storeAlertStore struct {
+	key        string // storeAlertCityStore or storeAlertRigStore
 	name       string // the rig's, or beads.CityStoreName
 	scope      string // the folder the store belongs to
 	silence    beads.StoreSilence
@@ -112,7 +113,15 @@ type storeAlertStore struct {
 	held       bool      // paused or suspended, so it may be silent
 }
 
+// storeAlertKey is a city's path and a store's key in it. The key isn't the
+// store's name, because a rig may be called what the city's own store is called.
 type storeAlertKey struct{ city, store string }
+
+// storeAlertCityStore is the key of a city's own store.
+const storeAlertCityStore = "city"
+
+// storeAlertRigStore is the key of a rig's store.
+func storeAlertRigStore(rigName string) string { return "rig:" + rigName }
 
 // storeAlertRecord outlives the caches: a reload replaces them, and a city that
 // starts again has new ones.
@@ -125,7 +134,8 @@ type storeAlertRecord struct {
 // storeOutage is one silence of one store.
 type storeOutage struct {
 	beads.StoreSilence
-	store      string
+	key        string // the store's, as in storeAlertKey
+	store      string // the store's name
 	scope      string
 	starting   bool // the city hasn't started
 	announced  bool
@@ -254,13 +264,13 @@ func observeStoreAlertStores(state api.State) []storeAlertStore {
 	for _, rig := range cfg.Rigs {
 		scopes[rig.Name] = resolveStoreScopeRoot(cityPath, rig.Path)
 	}
-	out := []storeAlertStore{observeStoreAlertStore(beads.CityStoreName, cityPath, stores.Work().Store)}
+	out := []storeAlertStore{observeStoreAlertStore(storeAlertCityStore, beads.CityStoreName, cityPath, stores.Work().Store)}
 	if stores.Work().Store == nil {
 		out[0].silent = true
 		out[0].silence = beads.UnopenedStoreSilence(state.StartedAt())
 	}
 	for _, rig := range stores.Rigs() {
-		out = append(out, observeStoreAlertStore(rig.Name, scopes[rig.Name], rig.Work.Store))
+		out = append(out, observeStoreAlertStore(storeAlertRigStore(rig.Name), rig.Name, scopes[rig.Name], rig.Work.Store))
 	}
 	if !slices.ContainsFunc(out, func(s storeAlertStore) bool { return s.silent }) {
 		return out
@@ -277,8 +287,8 @@ func observeStoreAlertStores(state api.State) []storeAlertStore {
 	return out
 }
 
-func observeStoreAlertStore(name, scope string, store beads.Store) storeAlertStore {
-	out := storeAlertStore{name: name, scope: scope}
+func observeStoreAlertStore(key, name, scope string, store beads.Store) storeAlertStore {
+	out := storeAlertStore{key: key, name: name, scope: scope}
 	if reporter, ok := beads.As[beads.CacheStatsReporter](store); ok {
 		stats := reporter.Stats()
 		out.silence, out.silent = stats.Silence()
@@ -326,15 +336,15 @@ func (a *storeAlerter) update(city storeAlertCity, now time.Time) (due, back []*
 			due = append(due, outage)
 		}
 	case storeAlertStartMoving:
-		record := a.records[storeAlertKey{city.path, beads.CityStoreName}]
+		record := a.records[storeAlertKey{city.path, storeAlertCityStore}]
 		if record != nil && record.outage != nil && !record.outage.announced {
 			record.outage = nil
 		}
 	case storeAlertHasStores:
 		present := make(map[string]bool, len(city.stores))
 		for _, store := range city.stores {
-			present[store.name] = true
-			ended, current := a.recordOf(city.path, store.name).update(store, now)
+			present[store.key] = true
+			ended, current := a.recordOf(city.path, store.key).update(store, now)
 			if ended != nil && ended.announced {
 				back = append(back, ended)
 			}
@@ -352,9 +362,9 @@ func (a *storeAlerter) update(city storeAlertCity, now time.Time) (due, back []*
 // updateStuckStart keeps one outage over the retries and phases of a start. It
 // uses the record of the city's own store, whose first answer ends it.
 func (a *storeAlerter) updateStuckStart(city storeAlertCity, now time.Time) *storeOutage {
-	record := a.recordOf(city.path, beads.CityStoreName)
+	record := a.recordOf(city.path, storeAlertCityStore)
 	if record.outage == nil {
-		record.outage = &storeOutage{store: beads.CityStoreName, scope: city.path, StoreSilence: beads.StoreSilence{Since: now}}
+		record.outage = &storeOutage{key: storeAlertCityStore, store: beads.CityStoreName, scope: city.path, StoreSilence: beads.StoreSilence{Since: now}}
 	}
 	outage := record.outage
 	outage.starting = true
@@ -364,8 +374,8 @@ func (a *storeAlerter) updateStuckStart(city storeAlertCity, now time.Time) *sto
 	return outage
 }
 
-func (a *storeAlerter) recordOf(cityPath, store string) *storeAlertRecord {
-	key := storeAlertKey{cityPath, store}
+func (a *storeAlerter) recordOf(cityPath, storeKey string) *storeAlertRecord {
+	key := storeAlertKey{cityPath, storeKey}
 	record := a.records[key]
 	if record == nil {
 		record = &storeAlertRecord{}
@@ -395,7 +405,7 @@ func (r *storeAlertRecord) update(store storeAlertStore, now time.Time) (ended, 
 		// A new cache takes the silence over when it is built. Until its first
 		// scan it still shows the old start, even if the cache it replaced got an
 		// answer or was held since.
-		r.outage = &storeOutage{store: store.name, scope: store.scope, StoreSilence: beads.StoreSilence{
+		r.outage = &storeOutage{key: store.key, store: store.name, scope: store.scope, StoreSilence: beads.StoreSilence{
 			Since: latestTime(store.silence.Since, r.heldAt, r.answeredAt),
 		}}
 	}
@@ -424,7 +434,7 @@ func (r *storeAlertRecord) hold(now time.Time) {
 func (a *storeAlerter) holdCityStore(cityPath string, now time.Time) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.recordOf(cityPath, beads.CityStoreName).hold(now)
+	a.recordOf(cityPath, storeAlertCityStore).hold(now)
 }
 
 // forgetGoneCities drops the records of the cities that are no longer
@@ -658,7 +668,7 @@ func (a *storeAlerter) stillSilent(cityPath string, outages []*storeOutage) bool
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return slices.ContainsFunc(outages, func(outage *storeOutage) bool {
-		record := a.records[storeAlertKey{cityPath, outage.store}]
+		record := a.records[storeAlertKey{cityPath, outage.key}]
 		return record != nil && record.outage == outage
 	})
 }

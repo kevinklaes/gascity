@@ -292,11 +292,12 @@ func TestStoreAlertGroupsStoresAndTellsRecovery(t *testing.T) {
 	f.at(40*time.Minute + 10*time.Second)
 	f.answer("orchard")
 	f.at(42 * time.Minute)
+	// The check at 42:00 saw the rig's answer before the city's came.
+	first, second := "gc: stores of city alpha answer again since 08:52: orchard (40m10s).", "gc: stores of city alpha answer again since 08:54: city (42m0s)."
+	f.wantDelivered(silent, first) // So its event is written before the next one.
 	f.answer("city")
 	f.check(f.ctx)
 	back := "gc: stores of city alpha answer again since 08:54: city (42m0s), orchard (40m10s)."
-	// The check at 42:00 saw the rig's answer before the city's came.
-	first, second := "gc: stores of city alpha answer again since 08:52: orchard (40m10s).", "gc: stores of city alpha answer again since 08:54: city (42m0s)."
 	f.wantDelivered(silent, first, second)
 	if got := storeRecoveryText("alpha", []*storeOutage{
 		{store: "city", StoreSilence: beads.StoreSilence{Since: f.time().Add(-42 * time.Minute)}, answeredAt: f.time()},
@@ -368,6 +369,22 @@ func TestStoreAlertText(t *testing.T) {
 	}
 }
 
+// TestStoreAlertOfARigNamedLikeTheCityStore: a rig may be called what the
+// city's own store is called. Its answers say nothing about that store.
+func TestStoreAlertOfARigNamedLikeTheCityStore(t *testing.T) {
+	f := newAlertFixture(t, "orchard")
+	f.city.cfg.Rigs[0].Name = beads.CityStoreName
+	rig := f.city.beadStores["orchard"]
+	f.city.beadStores = map[string]beads.Store{beads.CityStoreName: rig}
+	f.fail("answered 503", "city")
+	for d := time.Minute; d <= 20*time.Minute; d += time.Minute {
+		f.at(d)
+		scanNow(t, rig)
+		f.check(f.ctx)
+	}
+	f.wantDelivered(silentCity)
+}
+
 // TestStoreAlertOverReloads: new caches change neither the start of a silence
 // nor what was said about it.
 func TestStoreAlertOverReloads(t *testing.T) {
@@ -397,6 +414,7 @@ func TestStoreAlertAnswerBeforeTheSwap(t *testing.T) {
 	f := newAlertFixture(t, "orchard")
 	f.fail("answered 503", "orchard")
 	f.at(5 * time.Minute)
+	f.wantDelivered(silentOrchard) // A recovery would drop a message that isn't sent yet.
 	f.at(20 * time.Minute)
 	open := newControllerStateOpenCityStore
 	newControllerStateOpenCityStore = func(path string, mode gate.Mode, transport beads.NativeTransportMode) (beads.StoreOpenResult, error) {
@@ -483,7 +501,7 @@ func TestStoreAlertForgetsARemovedRig(t *testing.T) {
 			f.city.update(&cfg, f.sp)
 			f.at(10 * time.Minute)
 			f.wantDelivered(before...)
-			if _, kept := f.records[storeAlertKey{f.city.cityPath, "orchard"}]; kept {
+			if _, kept := f.records[storeAlertKey{f.city.cityPath, storeAlertRigStore("orchard")}]; kept {
 				t.Error("the record of a removed rig is kept")
 			}
 		})
