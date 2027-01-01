@@ -82,6 +82,19 @@ func getServeTestBead(t *testing.T, store beads.Store, id string) beads.Bead {
 	return bead
 }
 
+// openServeQueueRows answers a ready query with the beads of ids that are still
+// open, in the order given.
+func openServeQueueRows(t *testing.T, store beads.Store, ids ...string) []hookBead {
+	t.Helper()
+	var rows []hookBead
+	for _, id := range ids {
+		if bead := getServeTestBead(t, store, id); bead.Status == "open" {
+			rows = append(rows, hookBead{ID: id, Metadata: hookBeadMetadata(bead.Metadata)})
+		}
+	}
+	return rows
+}
+
 // TestControlDispatchNotYetCheckLeavesNoRecord drives a check that exits 118
 // through the real dispatcher disposition. With no retry budget an exit 78
 // escalates on its first refusal; a check without an answer must not: no
@@ -142,5 +155,38 @@ func TestControlDispatchNotYetCheckLeavesNoRecord(t *testing.T) {
 	}
 	if len(log) != 0 {
 		t.Errorf("event log = %q, want no event of any type", log)
+	}
+}
+
+// TestDrainWorkflowServeWorkServesOtherRunBehindNotYetCheck drains two runs with
+// real check scripts through the real dispatcher: run A's check has no answer
+// yet, and run B's check passes behind it.
+func TestDrainWorkflowServeWorkServesOtherRunBehindNotYetCheck(t *testing.T) {
+	cityDir, store := setUpServeSkipCity(t)
+	workflowServeIdlePollAttempts = 0
+	writeNotYetTestScript(t, cityDir, "wait.sh", notYetCheckScript)
+	writeNotYetTestScript(t, cityDir, "pass.sh", "#!/bin/sh\nexit 0\n")
+	waiting, _ := createCheckedRun(t, store, "run-a", "wait.sh")
+	other, _ := createCheckedRun(t, store, "run-b", "pass.sh")
+	stubServeQueue(t, func() []hookBead { return openServeQueueRows(t, store, waiting.ID, other.ID) })
+	dispatches := countServeDispatches(t)
+
+	result := drainServeSkipCity(t, cityDir)
+
+	if !result.processedAny {
+		t.Error("processedAny = false, want true: run B's check passed")
+	}
+	if got := getServeTestBead(t, store, other.ID); got.Status != "closed" || got.Metadata[beadmeta.OutcomeMetadataKey] != beadmeta.OutcomePass {
+		t.Errorf("run B's control = status %q outcome %q, want closed/pass", got.Status, got.Metadata[beadmeta.OutcomeMetadataKey])
+	}
+	got := getServeTestBead(t, store, waiting.ID)
+	if got.Status != "open" || got.Metadata[beadmeta.OutcomeMetadataKey] != "" || got.Metadata[beadmeta.AttemptLogMetadataKey] != "" {
+		t.Errorf("run A's waiting control = status %q outcome %q attempt log %q, want open with nothing spent",
+			got.Status, got.Metadata[beadmeta.OutcomeMetadataKey], got.Metadata[beadmeta.AttemptLogMetadataKey])
+	}
+	for name, id := range map[string]string{"run A": waiting.ID, "run B": other.ID} {
+		if dispatches[id] != 1 {
+			t.Errorf("%s's control dispatched %d times in one drain, want 1", name, dispatches[id])
+		}
 	}
 }
