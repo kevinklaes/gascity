@@ -121,6 +121,14 @@ func testDeps(cfg *config.City, sp runtime.Provider, runner SlingRunner) SlingDe
 	}, beads.NewMemStore())
 }
 
+// enableGraphApply turns on batch graph creation until the test ends.
+func enableGraphApply(t *testing.T) {
+	t.Helper()
+	prev := molecule.IsGraphApplyEnabled()
+	molecule.SetGraphApplyEnabled(true)
+	t.Cleanup(func() { molecule.SetGraphApplyEnabled(prev) })
+}
+
 // withStore is deps over one store s, as a single-store city wires it at city
 // scope: s is the work store, and the graph and sessions stores collapse onto
 // it.
