@@ -570,6 +570,10 @@ func (s *Server) buildStatusBody(ctx context.Context, lite bool) StatusBody {
 		}
 	}
 
+	if !citySuspended {
+		partialErrors = append(partialErrors, statusStoreSilences(st, cacheColdRigs, s.state.StartedAt(), time.Now())...)
+	}
+
 	return StatusBody{
 		Name:                cityName,
 		Path:                s.state.CityPath(),

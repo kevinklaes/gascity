@@ -1480,6 +1480,10 @@
           "description": "RestartWindow is the sliding time window for counting restarts.\nDuration string (e.g., \"30s\", \"5m\", \"1h\"). Defaults to \"1h\".",
           "default": "1h"
         },
+        "store_alert_to": {
+          "type": "string",
+          "description": "StoreAlertTo is the identity of the configured named session that is told\nwhen one of the city's bead stores hasn't answered for 5 minutes, and when\nit answers again. The message goes straight into the running session and\nneeds no store. Empty means that only the supervisor log and the city's\nevents say so."
+        },
         "session_circuit_breaker": {
           "type": "boolean",
           "description": "SessionCircuitBreaker enables the named-session respawn circuit breaker.\nWhen enabled, the controller suppresses no-progress named-session respawns\nafter the configured restart threshold is exceeded. Legacy only:\ndeprecated and ignored under the v2 reconciler, whose work ladder\nreplaces it."

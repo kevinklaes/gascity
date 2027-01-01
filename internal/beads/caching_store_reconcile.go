@@ -101,7 +101,8 @@ func (c *CachingStore) reconcileIfDue(now time.Time) {
 	// Counted before the gate is asked: the owner either sees this cycle in
 	// flight or the cycle sees the gate closed (WithStoreWork).
 	defer c.beginStoreWork()()
-	if c.reconcileGate != nil && !c.reconcileGate() {
+	if c.reconcilePaused() {
+		c.forgetFailedScans()
 		return
 	}
 	if c.nextReconcileDelay(now) == 0 && c.beginReconcile() {
@@ -369,7 +370,9 @@ func (c *CachingStore) runReconciliation() {
 	c.mu.RUnlock()
 
 	bdStart := time.Now()
+	c.beginFullScan()
 	fresh, err := ListFullScan(c.backing, cacheFullScanQuery())
+	c.endFullScan(err)
 	if err != nil {
 		bdLatency := time.Since(bdStart)
 		c.mu.Lock()

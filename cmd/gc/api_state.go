@@ -502,8 +502,9 @@ func primeThenStartReconciler(ctx context.Context, cs *beads.CachingStore, agent
 
 // buildStores creates bead stores for each rig in cfg.
 // Mail providers are NOT built here — all mail uses the city-level store.
-// Does not read or write mutable cs fields (safe to call unlocked); reads
-// the runtime suspension state file to gate per-rig cache refresh.
+// Call it unlocked: it takes cs.mu for a moment to read the store that each new
+// one replaces (inheritedSilence). It writes no mutable cs field, and reads the
+// runtime suspension state file to gate per-rig cache refresh.
 func (cs *controllerState) buildStores(cfg *config.City) map[string]beads.Store {
 	cityProvider := rawBeadsProviderForScope(cs.cityPath, cs.cityPath)
 	suspState := loadSuspensionStateBestEffort(cs.cityPath)
@@ -550,16 +551,37 @@ func (cs *controllerState) buildStores(cfg *config.City) map[string]beads.Store 
 			// Legacy file mode aliases every rig to the same backing store, so
 			// the cache handle must be shared too for immediate cross-rig reads.
 			if sharedLegacyCachedStore == nil {
-				sharedLegacyCachedStore = wrapWithCachingStore(cs.cacheCtx, sharedLegacyFileStore, cs.eventProv, true, cs.reconcileGate())
+				sharedLegacyCachedStore = wrapWithCachingStore(cs.cacheCtx, sharedLegacyFileStore, cs.eventProv, true, cs.reconcileGate(), inheritedSilence(cs.currentRigStore(rig.Name)))
 			}
 			stores[rig.Name] = sharedLegacyCachedStore
 			continue
 		}
 		store = cs.openRigStore(scopeProvider, rig.Name, scopeRoot, rig.EffectivePrefix(), cfg)
 		feed := cs.ledgerFeedRequest(cfg, ledgerFeedRigScope(rig.Name), cs.rigScopeGate(rig.Name))
-		stores[rig.Name] = wrapWithCachingStoreFeed(cs.cacheCtx, store, cs.eventProv, rigStoreBackgroundRefresh(suspState, rig), feed, cs.rigReconcileGate(rig.Name))
+		refresh := rigStoreBackgroundRefresh(suspState, rig)
+		opts := []beads.CachingStoreOption{cs.rigReconcileGate(rig.Name)}
+		if refresh {
+			// A suspended rig's cache has no loop that would forget an old
+			// failure, and would pass it on when the rig is resumed.
+			opts = append(opts, inheritedSilence(cs.currentRigStore(rig.Name)))
+		}
+		stores[rig.Name] = wrapWithCachingStoreFeed(cs.cacheCtx, store, cs.eventProv, refresh, feed, opts...)
 	}
 	return stores
+}
+
+// inheritedSilence starts a new cache with the silence of the store it
+// replaces, if any, so that a reload doesn't restart the time.
+func inheritedSilence(replaced beads.Store) beads.CachingStoreOption {
+	silence, _ := beads.SilenceOf(replaced)
+	return beads.WithSilence(silence)
+}
+
+// currentRigStore is the store in use for a rig, nil if it has none.
+func (cs *controllerState) currentRigStore(rigName string) beads.Store {
+	cs.mu.RLock()
+	defer cs.mu.RUnlock()
+	return cs.beadStores[rigName]
 }
 
 // rigStoreBackgroundRefresh reports whether the controller should run
@@ -1728,7 +1750,7 @@ func (cs *controllerState) update(cfg *config.City, sp runtime.Provider) {
 	var cityMailProv mail.Provider
 	var extSvc *extmsg.Services
 	if cityStore != nil {
-		cityStore = wrapWithCachingStoreFeed(cs.cacheCtx, cityStore, cs.eventProv, true, cs.ledgerFeedRequest(cfg, ledgerFeedCityScope, cs.cityScopeGate()), cs.reconcileGate())
+		cityStore = wrapWithCachingStoreFeed(cs.cacheCtx, cityStore, cs.eventProv, true, cs.ledgerFeedRequest(cfg, ledgerFeedCityScope, cs.cityScopeGate()), cs.reconcileGate(), inheritedSilence(cs.CityBeadStore()))
 		cityMailProv = newCityMailProvider(cs.storageRoutes, cityStore, cfg, cs.cityPath, cs.eventProv)
 		extSvc = newCityExtMsgServices(cs.storageRoutes, cityStore, cs.cityPath)
 	}

@@ -1853,6 +1853,10 @@ func runSupervisor(stdout, stderr io.Writer) int {
 		notifySdState(stderr, sdnotify.Watchdog)
 	}
 
+	// Before the first city starts: that start may be what hangs.
+	stopStoreAlerts := startStoreAlerts(ctx, reg, registry, stderr)
+	defer stopStoreAlerts()
+
 	// Initial reconcile.
 	safeReconcile()
 

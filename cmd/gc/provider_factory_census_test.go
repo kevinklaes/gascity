@@ -101,6 +101,7 @@ var canonicalProviderCalls = map[string]int{
 	"session_template_start.go:materializeSessionForAgentConfig:newSessionProvider:bind-error":                                                 1,
 	"session_template_start.go:materializeSessionForTemplateWithOptions:newSessionProvider:bind-error":                                         1,
 	"storage_verb_exclusion.go:<package>:newStatusSessionProviderForCityWithSnapshot:bind-error":                                               1,
+	"store_alert.go:storeAlertRecipient:newSessionProviderFromContext:bind-error":                                                              1,
 }
 
 // Multi-result forwarding is intentionally narrower than ordinary result

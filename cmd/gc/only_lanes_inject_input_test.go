@@ -65,6 +65,10 @@ const (
 	// laneInjectLifecycle: a lifecycle operation (O2's), not a lane
 	// producer: gc stop's graceful interrupt wave.
 	laneInjectLifecycle laneInjectClass = "lifecycle"
+	// laneInjectStoreSilent: the message that a bead store is silent. A lane
+	// op is written to a store, which may be the silent one, so this message
+	// can't be an op. Permanent.
+	laneInjectStoreSilent laneInjectClass = "store-silent"
 	// laneInjectTestSurface: reachable only from tests (legacy handlers
 	// served only through Server.ServeHTTP in tests, test-only helpers).
 	laneInjectTestSurface laneInjectClass = "test-surface"
@@ -79,14 +83,15 @@ type laneInjectEntry struct {
 // laneInjectAllowlist names every non-test site in laneInjectDirs, as
 // <prefix><file>:<func> (or <prefix><file>:var <name> for a package-level
 // declaration), that may type input into a runtime, interrupt its turn or
-// answer its prompt, with its class and why (DES-O1 §9). The executors and
-// wrappers are permanent. Protocol-mode sessions whose turn starts are
-// recorded (t3bridge) are lane sessions (laneServesLive, OJ-21 21p); the
-// fallbacks' "no lane serves" is a protocol-mode runtime whose turn starts
-// are not recorded, which none in tree is. OJ-21 deletes every unlisted
-// entry and every fallback: a target with no session row then gets no
-// notice, and the drain reminder the gate holds, which never used the queue
-// and runs only under the legacy reconciler, becomes lifecycle.
+// answer its prompt, with its class and why (DES-O1 §9). The executors, the
+// wrappers and the silent-store message are permanent. Protocol-mode
+// sessions whose turn starts are recorded (t3bridge) are lane sessions
+// (laneServesLive, OJ-21 21p); the fallbacks' "no lane serves" is a
+// protocol-mode runtime whose turn starts are not recorded, which none in
+// tree is. OJ-21 deletes every unlisted entry and every fallback: a target
+// with no session row then gets no notice, and the drain reminder the gate
+// holds, which never used the queue and runs only under the legacy
+// reconciler, becomes lifecycle.
 var laneInjectAllowlist = map[string]laneInjectEntry{
 	// The conversation lane's live executor.
 	"conversation_lane_exec.go:conversationLaneExec.Deliver":          {laneInjectExecutor, "lane executor: content"},
@@ -100,6 +105,8 @@ var laneInjectAllowlist = map[string]laneInjectEntry{
 	"cmd_session.go:attachmentCachingProvider.Respond": {laneInjectWrapper, "provider wrapper"},
 	// Lifecycle (O2), not a lane producer.
 	"worker_handle.go:workerInterruptSessionTargetWithConfig": {laneInjectLifecycle, "gc stop's graceful interrupt wave (I-g)"},
+	// The message about a silent store needs no store.
+	"store_alert.go:storeAlerter.send": {laneInjectStoreSilent, "the supervisor's message that a store is silent or answers again: a lane op would be written to the store that is silent"},
 	// Reachable only from tests.
 	"worker_handle.go:workerRespondSessionTargetWithConfig":                   {laneInjectTestSurface, "a test-only helper; no production caller"},
 	"internal/api/handler_session_interaction.go:Server.handleSessionRespond": {laneInjectTestSurface, "legacy handler served only through Server.ServeHTTP in tests"},
@@ -188,7 +195,7 @@ func TestOnlyLanesInjectInput(t *testing.T) {
 // (laneInjectFallbackPin) and checks every entry names a known class and a
 // reason.
 func TestLaneInjectFallbacksOnlyShrink(t *testing.T) {
-	known := []laneInjectClass{laneInjectExecutor, laneInjectWrapper, laneInjectUnlisted, laneInjectFallback, laneInjectLifecycle, laneInjectTestSurface}
+	known := []laneInjectClass{laneInjectExecutor, laneInjectWrapper, laneInjectUnlisted, laneInjectFallback, laneInjectLifecycle, laneInjectStoreSilent, laneInjectTestSurface}
 	fallbacks := 0
 	for site, e := range laneInjectAllowlist {
 		if !slices.Contains(known, e.class) {
