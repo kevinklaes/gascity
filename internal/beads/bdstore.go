@@ -520,6 +520,10 @@ type BdStore struct {
 
 	listSkipLabelsEnabled bool // whether bd list may receive --skip-labels
 
+	// now times the tries of a read (runBDTransientRead); nil reads the real
+	// clock. Only tests set it.
+	now func() time.Time
+
 	// beforeTx runs as each Tx begins; see WithBdStoreBeforeTx.
 	beforeTx func()
 
@@ -602,6 +606,9 @@ type BdStore struct {
 const (
 	bdTransientWriteAttempts = 3
 	bdTransientReadAttempts  = 3
+	// bdSlowReadAfter is how long a failed read may have run and still be
+	// repeated.
+	bdSlowReadAfter = 30 * time.Second
 )
 
 var (
@@ -2923,15 +2930,22 @@ func bdWriteTarget(args []string) (operation, id string) {
 // runBDTransientRead runs a read-only bd command, retrying on transient Dolt
 // connection errors (invalid connection, broken pipe, etc.). Reads are
 // idempotent so retry is unconditional on isBdAmbiguousWriteError, with no
-// stable-ID guard needed.
+// stable-ID guard needed. A read that ran bdSlowReadAfter or longer before it
+// failed isn't repeated: its store doesn't answer, and every repeat would hold
+// the caller as long again.
 func (s *BdStore) runBDTransientRead(args ...string) ([]byte, error) {
+	now := s.now
+	if now == nil {
+		now = time.Now
+	}
 	var (
 		out []byte
 		err error
 	)
 	for attempt := 1; attempt <= bdTransientReadAttempts; attempt++ {
+		started := now()
 		out, err = s.runner(s.dir, "bd", args...)
-		if err == nil || !isBdAmbiguousWriteError(err) || attempt == bdTransientReadAttempts {
+		if err == nil || !isBdAmbiguousWriteError(err) || attempt == bdTransientReadAttempts || now().Sub(started) >= bdSlowReadAfter {
 			return out, err
 		}
 		time.Sleep(time.Duration(attempt) * 50 * time.Millisecond)
