@@ -67,6 +67,9 @@ type Options struct {
 	// the work.
 	RootMetadata map[string]string
 
+	// Settle controls the lookup after a graph create with no clear answer.
+	Settle SettleOptions
+
 	nativeStepTopologyPrepared bool
 	stampAttachRootID          bool
 }
@@ -869,6 +872,11 @@ func attachStepRefs(step formula.RecipeStep) []string {
 // issues.batchApply), the beads are created one at a time as above, and a
 // partial failure then rolls back what was created (rollbackCreated), marking
 // failed only the beads it could not delete.
+//
+// A graph apply that returns no usable answer may have been written. If the
+// recipe has a root key, its root is looked up before anything is created
+// again (instantiateAfterUnknownCreate), and an outcome that can't be learned
+// is an UnsettledGraphError.
 func Instantiate(ctx context.Context, store beads.MoleculeTarget, recipe *formula.Recipe, opts Options) (*Result, error) {
 	if recipe == nil {
 		return nil, fmt.Errorf("recipe is nil")
@@ -890,6 +898,7 @@ func Instantiate(ctx context.Context, store beads.MoleculeTarget, recipe *formul
 	inPlaceOfGraphApply := false
 	if !opts.DeferAssignees && IsGraphApplyEnabled() {
 		if applier, ok := beads.As[beads.GraphApplyStore](store); ok {
+			started := opts.Settle.now()
 			result, err := instantiateViaGraphApply(ctx, applier, recipe, opts)
 			switch {
 			case err == nil:
@@ -897,6 +906,8 @@ func Instantiate(ctx context.Context, store beads.MoleculeTarget, recipe *formul
 			case beads.IsGraphApplyUnsupported(err):
 				graphApplyTracef("graph-apply unsupported fallback recipe=%s err=%v", recipe.Name, err)
 				inPlaceOfGraphApply = true
+			case graphRootKey(recipe) != "" && graphCreateMayHaveLanded(err):
+				return instantiateAfterUnknownCreate(ctx, store, applier, recipe, opts, graphRootKey(recipe), started, err)
 			case !isTransientGraphApplyError(err):
 				return nil, err
 			default:
@@ -926,6 +937,14 @@ func Instantiate(ctx context.Context, store beads.MoleculeTarget, recipe *formul
 		}
 	}
 
+	return instantiateSequential(store, recipe, opts, inPlaceOfGraphApply)
+}
+
+// instantiateSequential creates the recipe's beads one at a time and wires
+// them afterwards. inPlaceOfGraphApply says that the store's backend refused a
+// graph apply as unsupported: the ownership edges of its plan are then wired
+// too, and a partial failure is rolled back.
+func instantiateSequential(store beads.MoleculeTarget, recipe *formula.Recipe, opts Options, inPlaceOfGraphApply bool) (*Result, error) {
 	// Merge variable defaults from recipe with caller-provided vars.
 	vars := applyVarDefaults(opts.Vars, recipe.Vars)
 	priorityOverride := clonePriority(opts.PriorityOverride)

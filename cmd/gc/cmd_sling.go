@@ -636,6 +636,7 @@ func cmdSlingWithJSON(args []string, isFormula, doNudge, force bool, title strin
 				err:  scanErr,
 			}}))
 		},
+		GraphSettle: graphSettleOptions(stderr),
 	}
 
 	openClaimViews := func() ([]convoyStoreView, []sourceWorkflowStoreSkip, error) {

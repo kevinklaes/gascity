@@ -831,6 +831,11 @@ func ClassifyControllerError(err error) ControllerErrorTier {
 		}
 		tier = entry.tier
 	}
+	// A graph create with an unknown outcome is retried whatever its text says:
+	// the next try finds the run by its root key if it is there.
+	if tier == TierNone && molecule.IsUnsettledGraphError(err) {
+		return TierSemantic
+	}
 	return tier
 }
 
