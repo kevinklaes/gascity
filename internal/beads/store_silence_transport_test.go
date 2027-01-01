@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -61,35 +62,33 @@ func answer503(w http.ResponseWriter, _ *http.Request) {
 
 func TestStoreSilenceThroughTheRealStores(t *testing.T) {
 	type fault struct {
-		store func(t *testing.T, release <-chan struct{}) Store
+		// A store that hangs calls hang, which returns when the test is over.
+		store func(t *testing.T, hang func()) Store
 		// hangs is set for a store that never answers; the others fail.
 		hangs bool
 		says  string // part of the error
 	}
-	bd := func(run func(release <-chan struct{}) error) func(*testing.T, <-chan struct{}) Store {
-		return func(t *testing.T, release <-chan struct{}) Store {
-			return NewBdStore(t.TempDir(), func(_, _ string, _ ...string) ([]byte, error) { return nil, run(release) })
+	bd := func(run func(hang func()) error) func(*testing.T, func()) Store {
+		return func(t *testing.T, hang func()) Store {
+			return NewBdStore(t.TempDir(), func(_, _ string, _ ...string) ([]byte, error) { return nil, run(hang) })
 		}
 	}
-	fails := func(text string) func(<-chan struct{}) error {
-		return func(<-chan struct{}) error { return errors.New(text) }
+	fails := func(text string) func(func()) error {
+		return func(func()) error { return errors.New(text) }
 	}
-	hangs := func(release <-chan struct{}) error {
-		<-release
+	hangs := func(hang func()) error {
+		hang()
 		return errors.New("released")
 	}
-	native := func(fault http.HandlerFunc) func(*testing.T, <-chan struct{}) Store {
-		return func(t *testing.T, _ <-chan struct{}) Store { return silentNativeStore(t, fault) }
+	native := func(fault http.HandlerFunc) func(*testing.T, func()) Store {
+		return func(t *testing.T, _ func()) Store { return silentNativeStore(t, fault) }
 	}
 	for name, tc := range map[string]fault{
 		"auto: refused":     {store: native(nil), says: "connection refused"},
 		"auto: answers 503": {store: native(answer503), says: "503"},
-		"auto: never answers": {hangs: true, store: func(t *testing.T, release <-chan struct{}) Store {
+		"auto: never answers": {hangs: true, store: func(t *testing.T, hang func()) Store {
 			return silentNativeStore(t, func(w http.ResponseWriter, r *http.Request) {
-				select {
-				case <-release:
-				case <-r.Context().Done():
-				}
+				hang()
 				answer503(w, r)
 			})
 		}},
@@ -101,8 +100,13 @@ func TestStoreSilenceThroughTheRealStores(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			clock := newSilenceClock()
 			start := clock.now()
-			release, done := make(chan struct{}), make(chan struct{})
-			cs := NewCachingStoreForTest(tc.store(t, release), nil, WithClock(clock.now))
+			entered, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			var once sync.Once
+			hang := func() {
+				once.Do(func() { close(entered) })
+				<-release
+			}
+			cs := NewCachingStoreForTest(tc.store(t, hang), nil, WithClock(clock.now))
 			go func() {
 				defer close(done)
 				cs.ReconcileNowForTest()
@@ -112,8 +116,10 @@ func TestStoreSilenceThroughTheRealStores(t *testing.T) {
 				<-done
 			})
 			if tc.hangs {
-				for cs.Stats().ScanStartedAt.IsZero() {
-					time.Sleep(time.Millisecond)
+				select {
+				case <-entered:
+				case <-done:
+					t.Fatal("the scan ended without a call that hangs")
 				}
 			} else {
 				<-done

@@ -2275,6 +2275,11 @@ calls = 1
 tagged = true
 
 [[count]]
+path = "internal/beads/store_silence_transport_test.go"
+resource = "http_test_server"
+calls = 1
+
+[[count]]
 path = "internal/beads/updated_at_store_test.go"
 resource = "fixed_sleep"
 calls = 1
