@@ -480,6 +480,17 @@ type CacheStats struct {
 	// ReconcilePaused reports that the cache's reconcile gate (WithReconcileGate)
 	// was closed when Stats ran, so its periodic re-scans are skipped until it opens.
 	ReconcilePaused bool
+	// FailingSince is the start of the first full scan (Prime or reconcile)
+	// that failed since the last one that worked, zero if none has.
+	FailingSince time.Time
+	// ScanStartedAt is the start of the full scan running now, zero if none is.
+	ScanStartedAt time.Time
+	// LastScanOKAt is the end of the last full scan that worked. A partial
+	// result counts as one.
+	LastScanOKAt time.Time
+	// LastScanError is the error of the last full scan that failed since
+	// FailingSince.
+	LastScanError string
 }
 
 const (
@@ -1696,7 +1707,9 @@ func (c *CachingStore) prime(ctx context.Context) error {
 	var partialErr error
 	primeStart := c.clockNow()
 	for attempt := 1; attempt <= 3; attempt++ {
+		c.beginFullScan()
 		all, err = ListFullScan(c.backing, cacheFullScanQuery()) // active beads only; see cacheFullScanQuery
+		c.endFullScan(err)
 		if err == nil {
 			break
 		}
@@ -2103,9 +2116,7 @@ func (c *CachingStore) Stopped() <-chan struct{} {
 
 // Stats returns current cache statistics.
 func (c *CachingStore) Stats() CacheStats {
-	// The gate is immutable after construction; ask it outside c.mu so it can
-	// never deadlock against the cache.
-	paused := c.reconcileGate != nil && !c.reconcileGate()
+	paused := c.reconcilePaused()
 
 	c.mu.RLock()
 	defer c.mu.RUnlock()

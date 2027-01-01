@@ -194,6 +194,9 @@ func TestMergeOracleFieldCoverage(t *testing.T) {
 		"ReconcileRequests": true, // counts RequestReconcile calls, not merge outcome
 		// read from the reconcile gate by Stats; the merge neither reads nor writes it
 		"ReconcilePaused": true,
+		// written by the scan's caller (beginFullScan, endFullScan) before the
+		// merge, which neither reads nor writes them
+		"FailingSince": true, "ScanStartedAt": true, "LastScanOKAt": true, "LastScanError": true,
 	}
 	assertFieldsClassified(t, reflect.TypeOf(CacheStats{}), comparedStats, excludedStats)
 }
