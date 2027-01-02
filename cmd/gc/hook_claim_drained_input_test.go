@@ -11,26 +11,28 @@ import (
 )
 
 // TestDoHookClaimAfterTheRunsOwnDrain runs a whole claim over the state that a
-// build leaves when its implementation is finished: the launch convoy still has
-// an open member, the root names the implementation convoy, whose only member is
-// closed, and a later step is open. The claim must go on with that step
-// (gastownhall/gascity#9325). Without a drain record of the run, the same state
-// is input that somebody else finished, and the run is still ended.
+// build leaves when its implementation is finished: the root names the
+// implementation convoy, every member of it is closed, and a later step is
+// open. The claim must go on with that step (gastownhall/gascity#9325). When the
+// drain that took the convoy belongs to another run, the same state is input
+// that somebody else finished, and the run is still ended.
 func TestDoHookClaimAfterTheRunsOwnDrain(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		drained bool
 	}{
 		{name: "the run's own drain finished the input", drained: true},
-		{name: "no drain of the run recorded the input", drained: false},
+		{name: "a drain of another run finished the input", drained: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cityDir, cfg := purgeProofCity(t, "")
-			w := seedRepointedWorkflow(t)
-			if tc.drained {
-				addClosedDrainStep(t, w.store, w.root.ID, w.input.ID, "1")
+			w := seedDrainedBuildWorkflow(t, beadmeta.DrainContextSeparate)
+			if !tc.drained {
+				if err := w.store.SetMetadata(w.drain.ID, beadmeta.RootBeadIDMetadataKey, "another-run"); err != nil {
+					t.Fatalf("give the drain to another run: %v", err)
+				}
 			}
-			ops, claimed := purgeClaimOps(t, cityDir, cfg, w.store, []beads.Bead{w.publish})
+			ops, claimed := purgeClaimOps(t, cityDir, cfg, w.store, []beads.Bead{w.summarize})
 
 			var stdout, stderr bytes.Buffer
 			code := doHookClaim("query", cityDir, hookClaimOptions{
@@ -44,7 +46,7 @@ func TestDoHookClaimAfterTheRunsOwnDrain(t *testing.T) {
 				t.Fatalf("doHookClaim = %d, want 0 (stderr=%q)", code, stderr.String())
 			}
 
-			wantClaimed, wantStdout := []string{w.publish.ID}, `"bead_id":"`+w.publish.ID+`"`
+			wantClaimed, wantStdout := []string{w.summarize.ID}, `"bead_id":"`+w.summarize.ID+`"`
 			wantClosed, wantOutcome, wantReason := false, "", ""
 			if !tc.drained {
 				wantClaimed, wantStdout = nil, `"reason":"no_work"`
@@ -56,7 +58,7 @@ func TestDoHookClaimAfterTheRunsOwnDrain(t *testing.T) {
 			if !strings.Contains(stdout.String(), wantStdout) {
 				t.Errorf("stdout = %q, want it to contain %s", stdout.String(), wantStdout)
 			}
-			for _, id := range []string{w.root.ID, w.publish.ID} {
+			for _, id := range []string{w.root.ID, w.summarize.ID} {
 				got, err := w.store.Get(id)
 				if err != nil {
 					t.Fatalf("get %s: %v", id, err)
