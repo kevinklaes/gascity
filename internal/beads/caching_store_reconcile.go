@@ -767,6 +767,7 @@ func (c *CachingStore) mergeSnapshotLocked(
 		delete(c.beadSeq, id)
 		delete(c.localBeadAt, id)
 		delete(c.deps, id)
+		delete(c.unheldCloses, id)
 	}
 	c.pruneRetainedFencesLocked(now)
 	c.pruneAnnouncedClosesLocked(now)

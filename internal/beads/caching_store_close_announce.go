@@ -10,8 +10,9 @@ import (
 // the drain that announces each queued close once, and the record of the
 // closes the cache announced (announcedCloses). That is once per cache,
 // not once per close: a close another process made and announced itself
-// reaches this cache either as its bead.closed, absorbed as already announced,
-// or through a read, and when the read lands first this cache announces the
+// reaches this cache either as its bead.closed, applied as already announced
+// (to the held row, or as a note when the cache holds none: unheldCloses), or
+// through a read, and when the read lands first this cache announces the
 // close as well, so the bus carries two bead.closed for it. A read cannot tell
 // that close from a bd close, which announces nothing, so it never waits for a
 // peer's event: bead.closed delivery is at least once, and a consumer must
@@ -31,9 +32,15 @@ import (
 // marked silently installed (silentCloses), so a refresh with evidence of a
 // recent close still announces it, unless claimed: a closing write of ours
 // installs it and has claimed its close or found it announced elsewhere. A
-// closed row laid over a closed one keeps the mark it had. Caller must hold
-// c.mu in write mode.
+// closed row laid over a closed one keeps the mark it had. A note of an
+// announced close (unheldCloses) counts as a closed row before it, so a row
+// installed closed after that event is not marked silent; the install then
+// takes the note's place. Caller must hold c.mu in write mode.
 func (c *CachingStore) trackCloseTransitionLocked(id string, previous Bead, hadPrevious bool, installed Bead, announced, claimed bool) {
+	if !hadPrevious && c.unheldCloses[id].announced {
+		previous, hadPrevious = Bead{Status: "closed"}, true
+	}
+	delete(c.unheldCloses, id)
 	if installed.Status != "closed" {
 		c.noteNotClosedLocked(id)
 		c.dropQueuedCloseLocked(id)
@@ -46,10 +53,10 @@ func (c *CachingStore) trackCloseTransitionLocked(id string, previous Bead, hadP
 		delete(c.silentCloses, id)
 		return
 	}
-	switch intent := c.closeIntents[id]; {
+	switch {
 	case hadPrevious && previous.Status != "closed":
 		// A close observed over a cached open row.
-	case !hadPrevious && intent != nil && intent.announced < intent.generation:
+	case !hadPrevious && c.owesCloseLocked(id):
 		// A close a write of ours is making, observed before that write
 		// claims it: queue it so the claim (or the drain) announces it.
 	case !hadPrevious && claimed:
@@ -66,15 +73,45 @@ func (c *CachingStore) trackCloseTransitionLocked(id string, previous Bead, hadP
 		return
 	}
 	delete(c.silentCloses, id)
+	c.queueCloseLocked(id, installed)
+}
+
+// owesCloseLocked reports whether a closing write of this cache is in flight
+// for id whose generation's close nobody has announced yet. Caller must hold
+// c.mu.
+func (c *CachingStore) owesCloseLocked(id string) bool {
+	intent := c.closeIntents[id]
+	return intent != nil && intent.announced < intent.generation
+}
+
+// queueCloseLocked queues id's close, closed being the row read closed, under
+// the close generation of its closing writes in flight. Caller must hold c.mu
+// in write mode.
+func (c *CachingStore) queueCloseLocked(id string, closed Bead) {
 	if c.unannouncedCloses == nil {
 		c.unannouncedCloses = make(map[string]queuedClose)
 	}
-	queued := queuedClose{bead: cloneBead(installed)}
+	queued := queuedClose{bead: cloneBead(closed)}
 	if intent := c.closeIntents[id]; intent != nil {
 		queued.generation = intent.generation
 	}
 	c.unannouncedCloses[id] = queued
 	c.hasUnannouncedCloses.Store(true)
+}
+
+// unheldClose notes the close of a row the cache does not hold, which an
+// applied event showed (noteUnheldCloseLocked).
+type unheldClose struct {
+	// revision is the row's version the event's backing read returned, 0 where
+	// the backing stamps none.
+	revision int64
+	// announced says the close is on the bus already, or queued for it: the
+	// event was its bead.closed, or a bead.updated that another cache emitted
+	// as a snapshot, or it found a closing write of this cache in flight.
+	// The cache then announces it no more than it would the close of a row it
+	// holds closed. A later event about the same closed row does not reset it;
+	// a reopen does (noteNotClosedLocked).
+	announced bool
 }
 
 // queuedClose is a close waiting for the drain, with the close generation of
@@ -141,10 +178,15 @@ func (c *CachingStore) recordAnnouncedCloseLocked(id string, closed Bead, now ti
 // the cache holds closed at another version. Neither is announced while a
 // closing write of this cache is in flight for the row (that write announces
 // it), or when the cache announced this close recently
-// (announcedCloseCoversLocked). Caller must hold c.mu.
+// (announcedCloseCoversLocked). An unheld row whose close an applied event
+// announced (unheldCloses) is judged as a row held closed at the version that
+// event read. Caller must hold c.mu.
 func (c *CachingStore) announcesCloseLocked(id string, opts RowRefreshOptions, cached Bead, held bool, fresh Bead) bool {
+	noted := c.unheldCloses[id]
 	switch {
 	case fresh.Status != "closed" || c.closeIntents[id] != nil:
+		return false
+	case !held && noted.announced && (!opts.SeenOpen || sameRowVersion(Bead{Revision: noted.revision}, fresh)):
 		return false
 	case !held || c.heldSilentlyLocked(id, cached):
 		if !opts.AnnounceUnheldClose && !opts.SeenOpen {
@@ -279,9 +321,11 @@ func (c *CachingStore) announceUnannouncedCloses() {
 // It owns it when it cancels a close a read queued but has not drained yet, or
 // when the cached row it replaces is not closed. A cached row that is already
 // closed and not queued was announced by whoever installed it, so the write
-// does not announce again. With no cached row, or one held only silently
-// (heldSilentlyLocked), uncachedOwns decides: a write that itself closed the
-// bead owns its close; one that merely refreshed an uncached row does not.
+// does not announce again, and neither does it for an unheld row whose close an
+// applied event announced (unheldCloses). With no cached row otherwise, or one
+// held only silently (heldSilentlyLocked), uncachedOwns decides: a write that
+// itself closed the bead owns its close; one that merely refreshed an uncached
+// row does not.
 // Even a write that closed the bead declines when closed, the row it is
 // about to announce, is a close this cache announced recently
 // (announcedCloseCoversLocked): its backing close was a no-op on a row
@@ -301,6 +345,9 @@ func (c *CachingStore) claimCloseLocked(id string, closed *Bead, uncachedOwns, f
 		return true
 	}
 	previous, held := c.beads[id]
+	if !held && c.unheldCloses[id].announced {
+		return false
+	}
 	if !held || c.heldSilentlyLocked(id, previous) {
 		if !uncachedOwns {
 			return false
@@ -442,9 +489,15 @@ func (c *CachingStore) noteCloseClaimedLocked(id string, generation uint64) {
 
 // noteNotClosedLocked starts a new close generation for id's in-flight closing
 // writes: the bead was seen not closed, so a close after this is a new one,
-// and an announcement of an earlier close does not cover it. It is a no-op
-// when no closing write is in flight. Caller must hold c.mu in write mode.
+// and an announcement of an earlier close does not cover it. For the same
+// reason a note of an earlier close (unheldCloses) no longer counts as
+// announced; the note itself stays, because absorbFreshLocked needs it when
+// the reopened row is installed. Caller must hold c.mu in write mode.
 func (c *CachingStore) noteNotClosedLocked(id string) {
+	if noted, ok := c.unheldCloses[id]; ok {
+		noted.announced = false
+		c.unheldCloses[id] = noted
+	}
 	if intent := c.closeIntents[id]; intent != nil {
 		intent.generation++
 	}

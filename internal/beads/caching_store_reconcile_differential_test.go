@@ -110,6 +110,11 @@ type mergeEndState struct {
 	// close. The merge's prune drops every mark of a row it does not hold
 	// closed.
 	silentCloseIDs map[string]struct{}
+	// unheldCloseIDs is the key set of unheldCloses: the rows an applied event
+	// showed closed while the cache did not hold them. No seeded state carries
+	// a note and the merge writes none, so it must stay empty; that the orphan
+	// sweep drops a note is pinned by TestUnheldCloseNoteIsDropped.
+	unheldCloseIDs map[string]struct{}
 	// fenceFloor rises only when a retention older than the window is
 	// pruned; no seeded state carries one, so it must stay put.
 	fenceFloor     uint64
@@ -337,6 +342,7 @@ func captureEndState(c *CachingStore) mergeEndState {
 		announcedPruneNext:   c.announcedClosesPruneNext,
 		announcedPrunedAt:    c.announcedClosesPrunedAt,
 		silentCloseIDs:       keySet(c.silentCloses),
+		unheldCloseIDs:       keySet(c.unheldCloses),
 		fenceFloor:           c.fenceFloor,
 		state:                c.state,
 		lastFreshAt:          c.lastFreshAt,

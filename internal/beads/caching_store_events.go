@@ -280,7 +280,7 @@ func (c *CachingStore) applyEventFor(eventType string, payload json.RawMessage, 
 		// delayed echo too, so a stale event would reinstall it when its
 		// backing read fails or misses; the next scan fills in a row that
 		// does exist. A backing read that finds the row is the backing's
-		// answer.
+		// answer, and a closed one installs no row (noteUnheldCloseLocked).
 		if !refreshedFromBacking && eventType != "bead.deleted" {
 			return
 		}
@@ -295,6 +295,16 @@ func (c *CachingStore) applyEventFor(eventType string, payload json.RawMessage, 
 			}
 			return
 		}
+		if _, noted := c.unheldCloses[patch.ID]; noted && refreshedFromBacking && b.Status != "closed" &&
+			eventType != "bead.deleted" && c.beadSeq[patch.ID] > readSeq {
+			// Since this event read the row open, another event showed it
+			// closed, which left a note and no row to compare with. The two
+			// reads are unordered: installing this one could serve the closed
+			// row as open from a clean cache. The row goes dirty for a backing
+			// read to settle, which also finds a row that really reopened.
+			c.settleUnorderedReadLocked(patch.ID, b, true)
+			return
+		}
 	} else if !cached && refreshedFromBacking && eventType != "bead.deleted" &&
 		!c.writeFencedLocked(patch.ID, readSeq) && c.rowReadDisagreesLocked(patch.ID, b, true) {
 		// A refresh (a Live or Parent list, RefreshRow, another event)
@@ -304,6 +314,14 @@ func (c *CachingStore) applyEventFor(eventType string, payload json.RawMessage, 
 		// The row goes dirty for a backing read to settle.
 		c.settleUnorderedReadLocked(patch.ID, b, true)
 		return
+	}
+	if !heldAtLock && refreshedFromBacking && b.Status == "closed" {
+		// The backing's status decides, not the payload's.
+		switch eventType {
+		case "bead.created", "bead.updated", "bead.closed":
+			c.noteUnheldCloseLocked(eventType, b, readSeq, depsAuthoritative)
+			return
+		}
 	}
 	if current, ok := c.beads[patch.ID]; ok {
 		currentDeps, depsKnown := c.deps[patch.ID]
@@ -477,6 +495,60 @@ func (c *CachingStore) applyEventFor(eventType string, payload json.RawMessage, 
 	if mutated {
 		c.markFreshLocked(c.clockNow())
 	}
+}
+
+// noteUnheldCloseLocked applies an event (bead.created, bead.updated or
+// bead.closed) about a row the cache does not hold, whose backing read, begun
+// at readSeq, found it closed. It installs no row. A re-scan holds no closed
+// rows and nothing else keeps one current, so an installed copy would answer
+// Get, and List with IncludeClosed, in place of every later write around this
+// cache. It does the rest of what an install does: it settles an
+// older dirty mark, fences out reads begun before the event, drops a tombstone
+// the backing has disproved and any leftover edges, and makes the ready
+// verdicts of the row's dependents unknown. It keeps a note of the close
+// (unheldCloses) for the announcement rules, and queues a close that a closing
+// write of this cache is making and nobody has announced, as an install would:
+// the write may yet lose its answer and announce nothing.
+//
+// The row's edges stay unrecorded without costing the cache its dependency
+// coverage: a row the cache does not hold is offered by no readiness read, and
+// absorbFreshLocked gives the coverage up if the row comes back open without
+// its edges.
+//
+// snapshot says the event is another cache's own emission, which announces the
+// closes it observes; a bead.closed is an announcement in any case. Caller
+// must hold c.mu in write mode.
+func (c *CachingStore) noteUnheldCloseLocked(eventType string, closed Bead, readSeq uint64, snapshot bool) {
+	id := closed.ID
+	if c.beadSeq[id] <= readSeq {
+		// Checked before the stamp below. A newer stamp means the mark is for a
+		// read this one cannot be ordered against, and it stands.
+		delete(c.dirty, id)
+	}
+	c.noteMutationLocked(id)
+	delete(c.deletedSeq, id)
+	delete(c.retainedAt, id)
+	delete(c.deps, id)
+
+	announced := c.unheldCloses[id].announced
+	switch {
+	case eventType == "bead.closed" || (eventType == "bead.updated" && snapshot):
+		announced = true
+		c.dropQueuedCloseLocked(id)
+	case !announced && c.owesCloseLocked(id):
+		announced = true
+		c.queueCloseLocked(id, closed)
+	}
+	if c.unheldCloses == nil {
+		c.unheldCloses = make(map[string]unheldClose)
+	}
+	c.unheldCloses[id] = unheldClose{revision: closed.Revision, announced: announced}
+	if eventType == "bead.closed" {
+		c.noteCloseAnnouncedLocked(id)
+	}
+	c.clearDependentReadyProjectionsLocked(id)
+	c.updateStatsLocked()
+	c.markFreshLocked(c.clockNow())
 }
 
 func (c *CachingStore) updateEventDepsLocked(eventType string, b Bead, fields map[string]json.RawMessage, refreshedFromBacking, depsAuthoritative, outside bool) bool {

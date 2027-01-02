@@ -12,12 +12,13 @@ import (
 
 // The tests in this file pin the close of a row the cache never held, closed
 // out of band and then installed by a path that announces no close: a write
-// that only refreshes the row, a conditional write's refetch, an applied event
-// for an id the cache does not hold, or a list read that includes closed rows.
-// The install holds the row closed, but nothing announced its close, so a
-// refresh with evidence of a recent close (AnnounceUnheldClose, SeenOpen)
-// treats the row as unheld and announces it, as it would had the row stayed
-// uncached.
+// that only refreshes the row, a conditional write's refetch, or a list read
+// that includes closed rows. The install holds the row closed, but nothing
+// announced its close, so a refresh with evidence of a recent close
+// (AnnounceUnheldClose, SeenOpen) treats the row as unheld and announces it, as
+// it would had the row stayed uncached. An applied event that is not the
+// close's announcement leaves it to the refresh too, though it installs no row
+// (caching_store_unheld_close_internal_test.go).
 
 // feedRefreshOpts are the options the controller's ledger feed passes for a
 // row its journal page reads as closing.
@@ -161,9 +162,10 @@ func TestCachingStoreReadOverANeverHeldCloseLeavesItToTheRefresh(t *testing.T) {
 
 	for _, tc := range []struct {
 		name    string
+		unheld  bool // the read installs no row
 		install func(t *testing.T, cache *CachingStore, row Bead)
 	}{
-		{name: "apply_event_created", install: func(t *testing.T, cache *CachingStore, row Bead) {
+		{name: "apply_event_created", unheld: true, install: func(t *testing.T, cache *CachingStore, row Bead) {
 			open := row
 			open.Status = "open"
 			payload, err := json.Marshal(open)
@@ -191,8 +193,8 @@ func TestCachingStoreReadOverANeverHeldCloseLeavesItToTheRefresh(t *testing.T) {
 			row := outOfBandClosedRow(t, backing, parent.ID)
 			rec.take()
 			tc.install(t, cache, row)
-			if _, held, _ := cachedRowState(cache, row.ID); !held {
-				t.Fatal("the install did not hold the closed row; the case needs it held")
+			if _, held, _ := cachedRowState(cache, row.ID); held == tc.unheld {
+				t.Fatalf("the cache holds the closed row = %t, want %t", held, !tc.unheld)
 			}
 			rep, err := cache.RefreshRowReport(row.ID, feedRefreshOpts)
 			if err != nil {

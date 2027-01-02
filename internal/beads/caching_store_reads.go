@@ -383,9 +383,14 @@ func (c *CachingStore) refreshCachedBeads(query ListQuery, startSeq, startScan u
 			continue
 		}
 		if c.refetchFencedLocked(item.ID, startSeq) {
-			current, ok := c.beads[item.ID]
-			if ok && query.Matches(current) {
+			current, held := c.beads[item.ID]
+			switch {
+			case held && query.Matches(current):
 				refreshed = append(refreshed, cloneBead(current))
+			case !held && query.IncludesClosed() && query.Matches(item):
+				// A close event since the list began leaves no row behind
+				// (unheldCloses), so the list's own row answers, uninstalled.
+				refreshed = append(refreshed, cloneBead(item))
 			}
 			continue
 		}
@@ -794,9 +799,12 @@ type RowRefreshOptions struct {
 	// silently, and a full Prime then drops the closed row.
 	// So is the close of a row the cache holds closed only because a path
 	// that announces no close installed it over no cached row (a write that
-	// only refreshed the row, a conditional write's refetch, an applied
-	// event, a list read; silentCloses): for the announcement the row counts
-	// as unheld, and is reported so (RowRefresh.Held).
+	// only refreshed the row, a conditional write's refetch, a list read;
+	// silentCloses): for the announcement the row counts as unheld, and is
+	// reported so (RowRefresh.Held).
+	// A close that an applied event showed while the cache did not hold the
+	// row is announced only if that event was not its announcement
+	// (unheldCloses).
 	// Pass it with YieldToLocalWrites: a closing write of this cache can drop
 	// its row before it announces the close, and without the yield a refresh
 	// in between announces the close too. Pass it only with evidence the row

@@ -161,13 +161,20 @@ type CachingStore struct {
 	announcedCloses map[string]announcedClose
 	// silentCloses names the rows the cache holds closed that were installed
 	// over no cached row by a path that announced no close (a write that only
-	// refreshed the row, a conditional write's refetch, an applied event, a
-	// list read): nothing told the bus they closed. A RefreshRowReport with
-	// evidence of a recent close treats such a row as unheld
-	// (announcesCloseLocked). An install that announces the close or leaves
-	// the row open drops the mark, as does an eviction; each reconcile merge
-	// drops the marks of rows it does not hold closed.
+	// refreshed the row, a conditional write's refetch, a list read): nothing
+	// told the bus they closed. A RefreshRowReport with evidence of a recent
+	// close treats such a row as unheld (announcesCloseLocked). An install
+	// that announces the close or leaves the row open drops the mark, as does
+	// an eviction; each reconcile merge drops the marks of rows it does not
+	// hold closed.
 	silentCloses map[string]struct{}
+	// unheldCloses notes the rows an applied event showed closed in the
+	// backing while the cache did not hold them (noteUnheldCloseLocked). The
+	// event installs no row, since nothing would keep a closed one current;
+	// the note remembers whether the close is on the bus, and never answers a
+	// read. An install, an eviction, a full Prime replace and the reconcile's
+	// orphan sweep each drop it, so it lasts no longer than a held closed row.
+	unheldCloses map[string]unheldClose
 	// announcedClosesPruneNext is twice the entries the last prune of
 	// announcedCloses kept: recording a close prunes again only once the
 	// record has grown to it, so between prunes the record grows to at most
@@ -327,7 +334,8 @@ func (o CacheObservation) CacheRev() CacheRevision {
 // recentWriteVerifyWindow, raising the fence floor over each, so an install whose start predates a pruned fence spans more than the
 // window and is refused as raced. A full Prime replace drops tombstones but
 // raises the floor over them. An uncached event installs only a backing read
-// of the row, never its raw patch.
+// of the row, never its raw patch, and only when that read is not closed: a
+// closed one leaves a note in place of a row (unheldCloses).
 //
 // Known limits (not yet fenced), so a consumer must not trust more than this:
 //   - Every field-changing bead.updated is verified against the backing
@@ -378,6 +386,11 @@ func (o CacheObservation) CacheRev() CacheRevision {
 //   - An uncached event installs only its backing read, so a new row whose
 //     read fails or lags at event time waits for the next reconcile to
 //     appear.
+//   - A closed row the cache does hold (it held the row open when it closed,
+//     or a read or local write installed it closed) answers Get and List with
+//     IncludeClosed until the next reconcile drops it, so a write around the
+//     cache after the close, whose event did not arrive, is hidden until
+//     then.
 //   - A stale event that arrives late dirties the row. A delayed field
 //     update older than the cached row is verified against the backing, does
 //     not match, and, the backing read equalling the cached row, marks the
@@ -1074,6 +1087,7 @@ func (c *CachingStore) absorbFreshLocked(id string, bead Bead, now time.Time, op
 		opts.depsMode = depsFromFields
 	}
 	c.advanceObservationLocked()
+	_, notedClosed := c.unheldCloses[id] // trackCloseTransitionLocked drops the note
 	previous, hadPrevious := c.beads[id]
 	if !hadPrevious && opts.evicted != nil {
 		previous, hadPrevious = *opts.evicted, true
@@ -1098,6 +1112,12 @@ func (c *CachingStore) absorbFreshLocked(id string, bead Bead, now time.Time, op
 		// leave c.deps[id] untouched
 	case depsDrop:
 		delete(c.deps, id)
+	}
+	if notedClosed && bead.Status != "closed" && opts.depsMode != depsExplicit && !c.rowAnswersEdges(bead) {
+		// The row reopened since an event showed it closed, and the cache holds
+		// no edges for it. Under complete coverage that would read as "has no
+		// edges" and offer a blocked row as ready.
+		c.markDepsIncompleteLocked("a reopened row installed without its edges")
 	}
 	if opts.clearDirty {
 		delete(c.dirty, id)
@@ -1289,6 +1309,7 @@ func (c *CachingStore) evictLocked(id string) {
 	c.dropQueuedUpdateLocked(id)
 	delete(c.beads, id)
 	delete(c.silentCloses, id)
+	delete(c.unheldCloses, id)
 	delete(c.deps, id)
 	delete(c.dirty, id)
 	delete(c.beadSeq, id)
@@ -1831,6 +1852,7 @@ func (c *CachingStore) prime(ctx context.Context) error {
 		c.localBeadAt = nextLocalBeadAt
 		c.readyProjectionLost = nextReadyLost
 		c.deletedSeq = make(map[string]uint64)
+		c.unheldCloses = nil
 		// The replace dropped the beadSeq fences of the rows it replaced or
 		// dropped, and the deletion fences; like an eviction, it keeps the
 		// write fences of the rows it drops (the ones it holds closed) for
