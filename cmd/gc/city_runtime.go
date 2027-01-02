@@ -327,6 +327,9 @@ type CityRuntime struct {
 	// usageNow is the usage lane's clock; nil reads time.Now. Tests set it to
 	// drive the lane's retry floors and deadlines.
 	usageNow func() time.Time
+	// computeFactsRunning is true while a usage pass started by
+	// startDueComputeFacts runs.
+	computeFactsRunning atomic.Bool
 
 	// transcriptMetaEnabled is set only by the machine-wide supervisor after it
 	// has armed the event-correlation sidecar gate. One asynchronous snapshot pass
@@ -3445,12 +3448,12 @@ func (cr *CityRuntime) beadReconcileTick(ctx context.Context, sw *SeatWork, resu
 		recordPhase(TraceSiteSessionSnapshot, "bead_reconcile.load_session_snapshot", phaseStart, traceSessionSnapshotFields(sessionBeads))
 		result.SessionQueryPartial = result.SessionQueryPartial || sessionQueryPartial
 	}
-	// Emit any due compute usage facts by reusing the open-session snapshot this
+	// Count any due usage beside the tick, reusing the open-session snapshot this
 	// tick already loaded, rather than issuing a second redundant store scan. The
-	// boot pass covers the whole fleet at once on the readiness path, so it takes
+	// boot pass covers the whole fleet at once while the city starts, so it takes
 	// only the marker-gated terminal lane and leaves the fleet-proportional live
 	// lane to the first steady-state tick.
-	cr.emitDueComputeFacts(ctx, sessionBeads.OpenInfos(), bootReconcile)
+	cr.startDueComputeFacts(ctx, sessionBeads.OpenInfos(), bootReconcile)
 	// Historical sidecar reconciliation is supervisor-owned and asynchronous.
 	// Keep it off the synchronous boot/readiness pass; the first steady-state
 	// patrol starts one bounded-batch background pass without delaying city

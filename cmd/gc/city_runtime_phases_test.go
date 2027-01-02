@@ -25,16 +25,21 @@ import (
 // opRecordingStore records every store call a tick makes, in order, as a
 // stable one-line summary: the method, the bead it names and the shape of the
 // write (field and metadata key names, never values, which carry wall times).
-// onRecord, when set, sees each call as it is recorded.
+// onRecord, when set, sees each call as it is recorded; beforeRecord sees it
+// first and may hold it back.
 type opRecordingStore struct {
 	beads.Store
-	mu       sync.Mutex
-	ops      []string
-	onRecord func(op string)
+	mu           sync.Mutex
+	ops          []string
+	beforeRecord func(op string)
+	onRecord     func(op string)
 }
 
 func (s *opRecordingStore) record(format string, args ...any) {
 	op := fmt.Sprintf(format, args...)
+	if s.beforeRecord != nil {
+		s.beforeRecord(op)
+	}
 	s.mu.Lock()
 	s.ops = append(s.ops, op)
 	onRecord := s.onRecord
@@ -557,7 +562,16 @@ func TestCityRuntimeTickPhasesMatchLegacyTickRecordsAndStoreOps(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cr, store := newPhaseFixtureRuntime(t, tc.withReload, tc.withLane)
+			// The usage pass runs beside the tick. Its one call here is its List
+			// of closed rows; every call of the tick waits for the pass, so that
+			// List keeps its place in the log.
+			store.beforeRecord = func(op string) {
+				if !strings.Contains(op, "metadata=usage_close_pending") {
+					awaitUsagePass(t, cr)
+				}
+			}
 			runFixtureTick(cr, tc.trigger)
+			awaitUsagePass(t, cr)
 			gotStore := store.recorded()
 			gotOps := tickOperationRecords(t, cr)
 			assertLinesEqual(t, "tick operation records", gotOps, tc.wantOps)
@@ -778,6 +792,7 @@ func armMaintenanceLanes(t *testing.T, cr *CityRuntime, store *opRecordingStore)
 	}
 	cr.transcriptMetaEnabled = true
 	t.Cleanup(func() {
+		awaitUsagePass(t, cr) // it writes into the test's directories
 		cr.transcriptMetaMu.Lock()
 		done := cr.transcriptMetaDone
 		cr.transcriptMetaMu.Unlock()
@@ -834,6 +849,7 @@ func TestCityRuntimeTickV2RunsMaintenancePhasesOnly(t *testing.T) {
 	if !cr.runTickPhases(p, maintenancePhases(legacyTickPhases)) {
 		t.Fatal("the v2 tick phases stopped early")
 	}
+	awaitUsagePass(t, cr)
 	p.trace.end(TraceCompletionCompleted, traceRecordPayload{"phase": "tick"})
 	assertLinesEqual(t, "v2 tick operation records", tickOperationRecords(t, cr), []string{
 		"controller.tick.phase managed_dolt_preflight",
@@ -889,6 +905,7 @@ func TestCityRuntimeStartupV2RunsMaintenancePhasesOnly(t *testing.T) {
 	if !cr.runTickPhases(p, maintenancePhases(legacyStartupPhases)) {
 		t.Fatal("the v2 startup phases stopped early")
 	}
+	awaitUsagePass(t, cr)
 	p.trace.end(TraceCompletionCompleted, traceRecordPayload{"phase": "startup"})
 	assertLinesEqual(t, "v2 startup operation records", tickOperationRecords(t, cr), []string{
 		"controller.tick.phase reap_runtimes_bound_to_closed_beads",

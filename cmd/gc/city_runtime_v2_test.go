@@ -1165,6 +1165,7 @@ func TestCityRuntimeV2FullTickRunsOnlyMaintenance(t *testing.T) {
 	attachTestV2(t, cr)
 
 	runFixtureTick(cr, "patrol")
+	awaitUsagePass(t, cr)
 	if n := cr.legacySessionEntries.Load(); n != 0 {
 		t.Errorf("legacySessionEntries = %d after a v2 tick, want 0", n)
 	}

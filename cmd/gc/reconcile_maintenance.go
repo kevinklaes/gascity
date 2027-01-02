@@ -12,7 +12,7 @@ import "fmt"
 var beadReconcileMaintenancePhases = []tickPhase{
 	{name: "emit_due_compute_facts", run: func(cr *CityRuntime, p *tickPass) bool {
 		if cr.cityBeadStore() != nil {
-			cr.emitDueComputeFacts(p.ctx, p.sessionBeads.OpenInfos(), false)
+			cr.startDueComputeFacts(p.ctx, p.sessionBeads.OpenInfos(), false)
 		}
 		return false
 	}},
@@ -33,7 +33,7 @@ var beadReconcileMaintenancePhases = []tickPhase{
 var bootBeadReconcileMaintenancePhases = []tickPhase{
 	{name: "emit_due_compute_facts", run: func(cr *CityRuntime, p *tickPass) bool {
 		if cr.cityBeadStore() != nil {
-			cr.emitDueComputeFacts(p.ctx, p.sessionBeads.OpenInfos(), true)
+			cr.startDueComputeFacts(p.ctx, p.sessionBeads.OpenInfos(), true)
 		}
 		return false
 	}},
