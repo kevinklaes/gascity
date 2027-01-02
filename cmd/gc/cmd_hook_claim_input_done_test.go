@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -13,6 +15,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/beads/beadstest"
 	"github.com/gastownhall/gascity/internal/convoy"
+	"github.com/gastownhall/gascity/internal/dispatch"
 )
 
 // seedDoneWorkflow builds a store holding a workflow root whose input convoy
@@ -614,330 +617,381 @@ func TestRetireDoneWorkflowCandidatesKeepsInputHeldUnderOwnRouteTarget(t *testin
 	}
 }
 
-// trackedConvoy creates in store a convoy tracking one member, closing the
-// member when memberClosed.
-func trackedConvoy(t *testing.T, store beads.Store, title string, memberClosed bool) beads.Bead {
+// drainedBuildWorkflow is a build-base workflow (build-basic, and the
+// methodology builds that extend build-base) at the first claim after its
+// implementation drain. Its decompose stage created the work items and an
+// implementation convoy tracking them, and re-pointed the root's
+// gc.input_convoy_id from the pour-time input convoy to that convoy, because a
+// drain takes only the convoy that key names. The root's own drain then
+// worked every member to closed, the implementation convoy auto-closed with
+// its last member, and the summarize stage is open and routed to this lane.
+// The pour-time input convoy still tracks the open source bead, which only the
+// workflow's finalize closes.
+type drainedBuildWorkflow struct {
+	store                  *beads.MemStore
+	root, drain, summarize beads.Bead
+	implConvoyID           string
+	itemIDs                []string
+}
+
+// writeDrainedBuildItemFormula writes the one-step graph.v2 item formula the
+// drains here instantiate per member, standing in for do-work.
+func writeDrainedBuildItemFormula(t *testing.T, dir string) {
 	t.Helper()
-	member, err := store.Create(beads.Bead{Title: title + " member"})
-	if err != nil {
-		t.Fatalf("create %s member: %v", title, err)
+	content := `formula = "drain-item"
+version = 1
+contract = "graph.v2"
+type = "workflow"
+
+[[steps]]
+id = "work"
+title = "Work {{convoy_id}}"
+`
+	if err := os.WriteFile(filepath.Join(dir, "drain-item.formula.toml"), []byte(content), 0o644); err != nil {
+		t.Fatalf("write drain item formula: %v", err)
 	}
-	if memberClosed {
-		if err := store.Close(member.ID); err != nil {
-			t.Fatalf("close %s member: %v", title, err)
+}
+
+func seedDrainedBuildWorkflow(t *testing.T, drainContext string) drainedBuildWorkflow {
+	t.Helper()
+	dir := t.TempDir()
+	writeDrainedBuildItemFormula(t, dir)
+	store := beads.NewMemStore()
+	w := drainedBuildWorkflow{store: store}
+	create := func(b beads.Bead) beads.Bead {
+		t.Helper()
+		created, err := store.Create(b)
+		if err != nil {
+			t.Fatalf("create %q: %v", b.Title, err)
+		}
+		return created
+	}
+	track := func(convoyID string, ids ...string) {
+		t.Helper()
+		for _, id := range ids {
+			if err := convoy.TrackItemIn(convoy.MemberClasses{Convoy: beadstest.Work(store)}, convoyID, id); err != nil {
+				t.Fatalf("track %s in %s: %v", id, convoyID, err)
+			}
 		}
 	}
-	conv, err := store.Create(beads.Bead{Title: title, Type: "convoy"})
-	if err != nil {
-		t.Fatalf("create %s: %v", title, err)
-	}
-	if err := convoy.TrackItemIn(convoy.MemberClasses{Convoy: beadstest.Work(store)}, conv.ID, member.ID); err != nil {
-		t.Fatalf("track %s: %v", title, err)
-	}
-	return conv
-}
 
-// addClosedDrainStep records in store a closed drain step of rootID that
-// fanned convoyID out into count manifest rows, the summary an expanded drain
-// control keeps after it closes.
-func addClosedDrainStep(t *testing.T, store beads.Store, rootID, convoyID, count string) {
-	t.Helper()
-	drain, err := store.Create(beads.Bead{Title: "implement", Type: "task", Metadata: map[string]string{
-		beadmeta.RootBeadIDMetadataKey:          rootID,
-		beadmeta.DrainParentConvoyIDMetadataKey: convoyID,
-		beadmeta.DrainCountMetadataKey:          count,
-		beadmeta.DrainStateMetadataKey:          beadmeta.DrainStateExpanded,
+	source := create(beads.Bead{Title: "Implement slugify and make pytest pass", Type: "task"})
+	sourceConvoy := create(beads.Bead{Title: "input convoy for " + source.ID, Type: "convoy", Metadata: map[string]string{
+		beadmeta.SyntheticMetadataKey: "true",
 	}})
-	if err != nil {
-		t.Fatalf("create drain step of %s: %v", rootID, err)
-	}
-	if err := store.Close(drain.ID); err != nil {
-		t.Fatalf("close drain step %s: %v", drain.ID, err)
-	}
-}
-
-// drainedWorkflow is a graph.v2 workflow whose open post-drain step is
-// evaluated for retirement.
-type drainedWorkflow struct {
-	store   *beads.MemStore
-	launch  beads.Bead
-	input   beads.Bead
-	root    beads.Bead
-	publish beads.Bead
-}
-
-// seedRepointedWorkflow is the #9325 build-basic shape: the launch convoy
-// (gc.var.convoy_id) still tracks an open member, and gc.input_convoy_id was
-// repointed onto an implementation convoy whose only member is closed.
-func seedRepointedWorkflow(t *testing.T) drainedWorkflow {
-	t.Helper()
-	store := beads.NewMemStore()
-	w := drainedWorkflow{store: store}
-	w.launch = trackedConvoy(t, store, "launch input convoy", false)
-	w.input = trackedConvoy(t, store, "implementation convoy", true)
-	if err := store.Close(w.input.ID); err != nil {
-		t.Fatalf("close implementation convoy: %v", err)
-	}
-	var err error
-	w.root, err = store.Create(beads.Bead{Title: "build-basic", Metadata: map[string]string{
-		beadmeta.KindMetadataKey:                beadmeta.KindWorkflow,
-		beadmeta.FormulaContractMetadataKey:     beadmeta.FormulaContractGraphV2,
-		beadmeta.InputConvoyIDMetadataKey:       w.input.ID,
-		"gc.build.implementation_convoy_id":     w.input.ID,
-		beadmeta.FormulaVarPrefix + "convoy_id": w.launch.ID,
-		beadmeta.RoutedToMetadataKey:            "rig/worker",
+	track(sourceConvoy.ID, source.ID)
+	w.root = create(beads.Bead{Title: "build-basic", Type: "task", Metadata: map[string]string{
+		beadmeta.KindMetadataKey:            beadmeta.KindWorkflow,
+		beadmeta.FormulaContractMetadataKey: beadmeta.FormulaContractGraphV2,
+		beadmeta.InputConvoyIDMetadataKey:   sourceConvoy.ID,
 	}})
-	if err != nil {
-		t.Fatalf("create root: %v", err)
+	w.drain = create(beads.Bead{Title: "Drain build implementation", Type: "task", Metadata: map[string]string{
+		beadmeta.KindMetadataKey:              beadmeta.KindDrain,
+		beadmeta.RootBeadIDMetadataKey:        w.root.ID,
+		beadmeta.DrainContextMetadataKey:      drainContext,
+		beadmeta.DrainFormulaMetadataKey:      "drain-item",
+		beadmeta.DrainMemberAccessMetadataKey: beadmeta.DrainMemberAccessExclusive,
+	}})
+	w.summarize = create(beads.Bead{Title: "Write canonical implementation summary", Type: "task", Metadata: map[string]string{
+		beadmeta.RootBeadIDMetadataKey: w.root.ID,
+		beadmeta.RoutedToMetadataKey:   "rig/worker",
+	}})
+
+	// decompose: the work items, the implementation convoy tracking them, and
+	// the root re-pointed at that convoy for the drain.
+	for _, title := range []string{"slugify words", "slugify separators"} {
+		w.itemIDs = append(w.itemIDs, create(beads.Bead{Title: title, Type: "task", Metadata: map[string]string{
+			beadmeta.RootBeadIDMetadataKey: w.root.ID,
+		}}).ID)
 	}
-	w.publish = addOpenStep(t, store, w.root.ID, "publish")
+	impl := create(beads.Bead{Title: "build-basic-implementation", Type: "convoy"})
+	w.implConvoyID = impl.ID
+	track(impl.ID, w.itemIDs...)
+	if err := store.SetMetadataBatch(w.root.ID, map[string]string{
+		beadmeta.InputConvoyIDMetadataKey:   impl.ID,
+		"gc.build.implementation_convoy_id": impl.ID,
+	}); err != nil {
+		t.Fatalf("re-point root input convoy: %v", err)
+	}
+
+	workOwnDrain(t, store, w.drain.ID, dir)
+	if err := store.Close(impl.ID); err != nil {
+		t.Fatalf("auto-close implementation convoy: %v", err)
+	}
+	members, err := convoy.MembersIn(convoy.MemberClasses{Convoy: beadstest.Work(store)}, impl.ID, true)
+	if err != nil || len(members) != len(w.itemIDs) {
+		t.Fatalf("implementation convoy members = %d, %v; want %d", len(members), err, len(w.itemIDs))
+	}
+	for _, m := range members {
+		if !convoy.IsTerminalStatus(m.Status) {
+			t.Fatalf("member %s status = %q after the drain; want terminal", m.ID, m.Status)
+		}
+	}
+	for _, b := range []*beads.Bead{&w.root, &w.drain, &w.summarize} {
+		if *b, err = store.Get(b.ID); err != nil {
+			t.Fatalf("reload %s: %v", b.ID, err)
+		}
+	}
 	return w
 }
 
-// seedLaunchDrainedWorkflow is the `implement --on <convoy>` shape: the
-// root's gc.input_convoy_id is its launch convoy (gc.var.convoy_id), and every
-// member it tracks is closed.
-func seedLaunchDrainedWorkflow(t *testing.T) drainedWorkflow {
+// workOwnDrain runs the drain control drainID to its close through the
+// control dispatcher, working each item workflow it mints the way do-work
+// does: close-source-anchor closes the item's source member with a pass, then
+// the item's steps and root close with a pass.
+func workOwnDrain(t *testing.T, store *beads.MemStore, drainID, formulaDir string) {
 	t.Helper()
-	store := beads.NewMemStore()
-	w := drainedWorkflow{store: store}
-	w.launch = trackedConvoy(t, store, "launch input convoy", true)
-	second, err := store.Create(beads.Bead{Title: "second member"})
-	if err != nil {
-		t.Fatalf("create second member: %v", err)
-	}
-	if err := store.Close(second.ID); err != nil {
-		t.Fatalf("close second member: %v", err)
-	}
-	if err := convoy.TrackItemIn(convoy.MemberClasses{Convoy: beadstest.Work(store)}, w.launch.ID, second.ID); err != nil {
-		t.Fatalf("track second member: %v", err)
-	}
-	w.input = w.launch
-	w.root, err = store.Create(beads.Bead{Title: "implement", Metadata: map[string]string{
-		beadmeta.KindMetadataKey:                beadmeta.KindWorkflow,
-		beadmeta.FormulaContractMetadataKey:     beadmeta.FormulaContractGraphV2,
-		beadmeta.InputConvoyIDMetadataKey:       w.launch.ID,
-		beadmeta.FormulaVarPrefix + "convoy_id": w.launch.ID,
-		beadmeta.RoutedToMetadataKey:            "rig/worker",
-	}})
-	if err != nil {
-		t.Fatalf("create root: %v", err)
-	}
-	w.publish = addOpenStep(t, store, w.root.ID, "summarize")
-	return w
-}
-
-// addOpenStep creates an open routed step of rootID.
-func addOpenStep(t *testing.T, store beads.Store, rootID, title string) beads.Bead {
-	t.Helper()
-	step, err := store.Create(beads.Bead{Title: title, Metadata: map[string]string{
-		beadmeta.RootBeadIDMetadataKey:        rootID,
-		beadmeta.ContinuationGroupMetadataKey: "pool-workflow",
-		beadmeta.RoutedToMetadataKey:          "rig/worker",
-	}})
-	if err != nil {
-		t.Fatalf("create %s step: %v", title, err)
-	}
-	return step
-}
-
-// TestWorkflowInputDonePendingWhenOwnDrainConsumedRepointedConvoy pins
-// gastownhall/gascity#9325: build-basic's decompose repoints the root's
-// gc.input_convoy_id onto its implementation convoy and the workflow's own
-// drain fans that convoy out. Once the drain has closed every member, the
-// input convoy reads as terminal, but that is the workflow's own progress:
-// publish is still to run, so the workflow must not be retired.
-func TestWorkflowInputDonePendingWhenOwnDrainConsumedRepointedConvoy(t *testing.T) {
-	w := seedRepointedWorkflow(t)
-	addClosedDrainStep(t, w.store, w.root.ID, w.input.ID, "1")
-
-	rootID, done, err := workflowInputCompleteIn(w.store, w.publish, nil)
-	if err != nil {
-		t.Fatalf("workflowInputDone(publish): %v", err)
-	}
-	if rootID != w.root.ID {
-		t.Fatalf("workflowInputDone(publish) root = %q, want %q", rootID, w.root.ID)
-	}
-	if done {
-		t.Fatalf("workflowInputDone(publish) = complete for root %s: its own drain fanned out input convoy %s, so the closed members are its progress; retiring would skip publish %s", w.root.ID, w.input.ID, w.publish.ID)
-	}
-}
-
-// TestWorkflowInputDonePendingWhenOwnDrainConsumedLaunchConvoy is the
-// `implement --on <convoy>` shape: nothing is repointed, the workflow's own
-// drain fans out its launch convoy and closes every member, and summarize and
-// publish are still to run.
-func TestWorkflowInputDonePendingWhenOwnDrainConsumedLaunchConvoy(t *testing.T) {
-	w := seedLaunchDrainedWorkflow(t)
-	addClosedDrainStep(t, w.store, w.root.ID, w.launch.ID, "2")
-
-	_, done, err := workflowInputCompleteIn(w.store, w.publish, nil)
-	if err != nil {
-		t.Fatalf("workflowInputDone(summarize): %v", err)
-	}
-	if done {
-		t.Fatalf("workflowInputDone(summarize) = complete for root %s: its own drain fanned out launch convoy %s into 2 items; retiring would skip %s", w.root.ID, w.launch.ID, w.publish.ID)
-	}
-}
-
-// TestWorkflowInputDoneCompleteWhenOwnDrainHadNoRows: a drain of the root's
-// own input convoy that found no open member took no work from it, so the
-// members were terminal before the workflow ran and the input is done.
-func TestWorkflowInputDoneCompleteWhenOwnDrainHadNoRows(t *testing.T) {
-	w := seedLaunchDrainedWorkflow(t)
-	addClosedDrainStep(t, w.store, w.root.ID, w.launch.ID, "0")
-
-	_, done, err := workflowInputCompleteIn(w.store, w.publish, nil)
-	if err != nil {
-		t.Fatalf("workflowInputDone(summarize): %v", err)
-	}
-	if !done {
-		t.Fatalf("workflowInputDone(summarize) = pending for root %s: its drain of %s recorded no rows, so the input was already done", w.root.ID, w.launch.ID)
-	}
-}
-
-// TestWorkflowInputDoneDrainRecordMatchesOnlyThisRootAndConvoy pins which
-// drain records hold the verdict pending: only a drain step of this root,
-// over the convoy the root names now, with at least one row.
-func TestWorkflowInputDoneDrainRecordMatchesOnlyThisRootAndConvoy(t *testing.T) {
-	for _, tc := range []struct {
-		name     string
-		seed     func(t *testing.T) drainedWorkflow
-		drains   func(t *testing.T, w drainedWorkflow)
-		wantDone bool
-	}{
-		{
-			name: "repointed convoy drained by another root",
-			seed: seedRepointedWorkflow,
-			drains: func(t *testing.T, w drainedWorkflow) {
-				other, err := w.store.Create(beads.Bead{Title: "other workflow", Metadata: map[string]string{beadmeta.KindMetadataKey: beadmeta.KindWorkflow}})
-				if err != nil {
-					t.Fatal(err)
-				}
-				addClosedDrainStep(t, w.store, other.ID, w.input.ID, "1")
-			},
-			wantDone: true,
-		},
-		{
-			name: "launch convoy drained by another root",
-			seed: seedLaunchDrainedWorkflow,
-			drains: func(t *testing.T, w drainedWorkflow) {
-				other, err := w.store.Create(beads.Bead{Title: "other workflow", Metadata: map[string]string{beadmeta.KindMetadataKey: beadmeta.KindWorkflow}})
-				if err != nil {
-					t.Fatal(err)
-				}
-				addClosedDrainStep(t, w.store, other.ID, w.launch.ID, "2")
-			},
-			wantDone: true,
-		},
-		{
-			name: "this root drained a convoy it no longer names",
-			seed: seedRepointedWorkflow,
-			drains: func(t *testing.T, w drainedWorkflow) {
-				addClosedDrainStep(t, w.store, w.root.ID, w.launch.ID, "1")
-			},
-			wantDone: true,
-		},
-		{
-			name: "two drains of the repointed convoy, one with rows",
-			seed: seedRepointedWorkflow,
-			drains: func(t *testing.T, w drainedWorkflow) {
-				addClosedDrainStep(t, w.store, w.root.ID, w.input.ID, "0")
-				addClosedDrainStep(t, w.store, w.root.ID, w.input.ID, "1")
-			},
-			wantDone: false,
-		},
-		{
-			name: "two drains of the launch convoy, one with rows",
-			seed: seedLaunchDrainedWorkflow,
-			drains: func(t *testing.T, w drainedWorkflow) {
-				addClosedDrainStep(t, w.store, w.root.ID, w.launch.ID, "0")
-				addClosedDrainStep(t, w.store, w.root.ID, w.launch.ID, "2")
-			},
-			wantDone: false,
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			w := tc.seed(t)
-			tc.drains(t, w)
-			_, done, err := workflowInputCompleteIn(w.store, w.publish, nil)
-			if err != nil {
-				t.Fatalf("workflowInputDone(%s): %v", w.publish.ID, err)
+	opts := dispatch.ProcessOptions{Work: beadstest.Work(store), FormulaSearchPaths: []string{formulaDir}}
+	for pass := 0; pass < 10; pass++ {
+		control, err := store.Get(drainID)
+		if err != nil {
+			t.Fatalf("get drain %s: %v", drainID, err)
+		}
+		if control.Status == "closed" {
+			if got := control.Metadata[beadmeta.OutcomeMetadataKey]; got != beadmeta.OutcomePass {
+				t.Fatalf("drain %s closed with gc.outcome=%q, want pass", drainID, got)
 			}
-			if done != tc.wantDone {
-				t.Fatalf("workflowInputDone(%s) complete = %t, want %t", w.publish.ID, done, tc.wantDone)
+			return
+		}
+		if _, err := dispatch.ProcessControl(beadstest.Graph(store), control, opts); err != nil && !errors.Is(err, dispatch.ErrControlPending) {
+			t.Fatalf("ProcessControl(%s): %v", drainID, err)
+		}
+		itemRoots, err := store.List(beads.ListQuery{Metadata: map[string]string{
+			beadmeta.DrainControlIDMetadataKey: drainID,
+			beadmeta.KindMetadataKey:           beadmeta.KindWorkflow,
+		}})
+		if err != nil {
+			t.Fatalf("list item roots of %s: %v", drainID, err)
+		}
+		for _, item := range itemRoots {
+			passed := map[string]string{beadmeta.OutcomeMetadataKey: beadmeta.OutcomePass}
+			if _, err := store.CloseAll([]string{item.Metadata[beadmeta.DrainMemberIDMetadataKey]}, passed); err != nil {
+				t.Fatalf("close source member of %s: %v", item.ID, err)
+			}
+			steps, err := store.List(beads.ListQuery{Metadata: map[string]string{beadmeta.RootBeadIDMetadataKey: item.ID}})
+			if err != nil {
+				t.Fatalf("list steps of %s: %v", item.ID, err)
+			}
+			ids := []string{}
+			for _, step := range steps {
+				if step.ID != item.ID {
+					ids = append(ids, step.ID)
+				}
+			}
+			if _, err := store.CloseAll(append(ids, item.ID), passed); err != nil {
+				t.Fatalf("close item workflow %s: %v", item.ID, err)
+			}
+		}
+	}
+	t.Fatalf("drain %s did not close", drainID)
+}
+
+// The collision every build-basic run hit on 1.6.0 and 1.6.1: at the first
+// claim after the implementation drain, every member of the root's re-pointed
+// input convoy is terminal, worked to closed by the root's own drain, and the
+// claim retired the live workflow as skipped ("input convoy work already
+// terminal; nothing to do") before its summarize, review, finalize and publish
+// stages ran. Members the workflow's own drain took are that workflow's work,
+// not finished input: the claim keeps the workflow, for the separate and the
+// shared drain context alike.
+func TestRetireDoneWorkflowCandidatesKeepsWorkflowAfterItsOwnDrain(t *testing.T) {
+	for _, drainContext := range []string{beadmeta.DrainContextSeparate, beadmeta.DrainContextShared} {
+		t.Run(drainContext, func(t *testing.T) {
+			w := seedDrainedBuildWorkflow(t, drainContext)
+			retired := ""
+			ops := hookClaimOps{
+				InputVerdict: func(ctx context.Context, _ string, _ []string, candidate beads.Bead, ids []string, prove workflowInputAbsenceProver) (workflowInputVerdict, error) {
+					return workflowInputDone(ctx, beadstest.Work(w.store), candidate, ids, prove)
+				},
+				RetireWorkflow: func(_ context.Context, _ string, _ []string, verdict workflowInputVerdict) error {
+					retired = verdict.RootID
+					return skipDoneWorkflow(w.store, verdict.RootID)
+				},
+			}
+			opts := hookClaimOptions{
+				Assignee:           "rig/worker-1",
+				IdentityCandidates: []string{"rig/worker-1"},
+				RouteTargets:       []string{"rig/worker"},
+			}
+			var stderr bytes.Buffer
+			kept, err := retireDoneWorkflowCandidates([]beads.Bead{w.summarize}, opts, ops, "/rig", &stderr)
+			if err != nil {
+				t.Fatalf("retireDoneWorkflowCandidates: %v", err)
+			}
+			if retired != "" || len(kept) != 1 || kept[0].ID != w.summarize.ID {
+				t.Fatalf("retired %q, kept %d candidates (stderr=%q); want workflow %s kept with its summarize step %s", retired, len(kept), stderr.String(), w.root.ID, w.summarize.ID)
+			}
+			for _, id := range []string{w.root.ID, w.summarize.ID} {
+				got, err := w.store.Get(id)
+				if err != nil {
+					t.Fatalf("get %s: %v", id, err)
+				}
+				if got.Status == "closed" {
+					t.Errorf("%s closed (gc.outcome=%q, close_reason=%q); the workflow still has stages to run", id, got.Metadata[beadmeta.OutcomeMetadataKey], got.Metadata["close_reason"])
+				}
 			}
 		})
 	}
 }
 
-// drainListFailingStore fails the List that looks up a root's drain steps and
-// serves every other read from the wrapped store.
+// After its own drain the workflow reads as pending whether the candidate is
+// its root or one of its steps.
+func TestWorkflowInputDonePendingAfterItsOwnDrain(t *testing.T) {
+	w := seedDrainedBuildWorkflow(t, beadmeta.DrainContextSeparate)
+	for _, candidate := range []beads.Bead{w.root, w.summarize} {
+		verdict, err := workflowInputDone(context.Background(), beadstest.Work(w.store), candidate, nil, nil)
+		if err != nil {
+			t.Fatalf("workflowInputDone(%s): %v", candidate.ID, err)
+		}
+		if verdict.RootID != w.root.ID || verdict.State != workflowInputPending {
+			t.Fatalf("workflowInputDone(%s) = %+v, want pending for root %s", candidate.ID, verdict, w.root.ID)
+		}
+	}
+}
+
+// A drained convoy, or its members, that the city later purged is the same
+// collision in its purge face: the root's own drain took the convoy, so its
+// absence says nothing about the rest of the workflow, which is kept rather
+// than failed as input_purged. A workflow whose input is the same purged
+// convoy but that never drained it is still retired as purged (#8954).
+func TestWorkflowInputDoneDoesNotPurgeWorkflowWhoseOwnDrainTookTheConvoy(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		purge func(w drainedBuildWorkflow) []string
+	}{
+		{name: "convoy purged", purge: func(w drainedBuildWorkflow) []string { return []string{w.implConvoyID} }},
+		{name: "members purged", purge: func(w drainedBuildWorkflow) []string { return w.itemIDs }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := seedDrainedBuildWorkflow(t, beadmeta.DrainContextSeparate)
+			other := seedPurgedInputWorkflow(t, w.store, w.implConvoyID)
+			prover := &recordingProver{absent: map[string]bool{}}
+			for _, id := range tc.purge(w) {
+				if err := w.store.Delete(id); err != nil {
+					t.Fatalf("purge %s: %v", id, err)
+				}
+				prover.absent[id] = true
+			}
+
+			verdict, err := workflowInputDone(context.Background(), beadstest.Work(w.store), w.summarize, nil, prover.prove)
+			if err != nil {
+				t.Fatalf("workflowInputDone(%s): %v", w.summarize.ID, err)
+			}
+			if verdict.RootID != w.root.ID || verdict.State != workflowInputPending {
+				t.Fatalf("workflowInputDone(%s) = %+v, want pending for root %s", w.summarize.ID, verdict, w.root.ID)
+			}
+			verdict, err = workflowInputDone(context.Background(), beadstest.Work(w.store), other.open, nil, prover.prove)
+			if err != nil {
+				t.Fatalf("workflowInputDone(%s): %v", other.open.ID, err)
+			}
+			if verdict.RootID != other.root.ID || verdict.State != workflowInputPurged {
+				t.Fatalf("workflowInputDone(%s) = %+v, want purged for root %s", other.open.ID, verdict, other.root.ID)
+			}
+		})
+	}
+}
+
+// drainListFailingStore fails the listing of a workflow's drains and serves
+// every other read from the store it wraps.
 type drainListFailingStore struct {
 	beads.Store
 }
 
-func (s drainListFailingStore) List(q beads.ListQuery) ([]beads.Bead, error) {
-	if _, ok := q.Metadata[beadmeta.DrainParentConvoyIDMetadataKey]; ok {
-		return nil, errors.New("drain lookup unavailable")
+func (s drainListFailingStore) List(query beads.ListQuery) ([]beads.Bead, error) {
+	if query.Metadata[beadmeta.KindMetadataKey] == beadmeta.KindDrain {
+		return nil, errors.New("drain listing refused")
 	}
-	return s.Store.List(q)
+	return s.Store.List(query)
 }
 
-// TestWorkflowInputDoneDrainLookupErrorKeepsTheCandidate: a failed drain-step
-// lookup leaves the verdict pending with the error, and the claim keeps the
-// candidate instead of retiring its workflow.
-func TestWorkflowInputDoneDrainLookupErrorKeepsTheCandidate(t *testing.T) {
-	w := seedRepointedWorkflow(t)
+// A drain listing that fails settles nothing: the verdict stays pending with
+// the error, so an unscoped claim logs it and keeps the candidate, as it does
+// for every other read error of the check (#6475).
+func TestRetireDoneWorkflowCandidatesKeepsWorkflowWhenItsDrainsCannotBeListed(t *testing.T) {
+	w := seedDrainedBuildWorkflow(t, beadmeta.DrainContextSeparate)
 	store := drainListFailingStore{Store: w.store}
-
-	verdict, err := workflowInputDone(context.Background(), beadstest.Work(store), w.publish, nil, nil)
-	if err == nil || !strings.Contains(err.Error(), "drain lookup unavailable") {
-		t.Fatalf("workflowInputDone(publish) err = %v, want the drain lookup failure", err)
+	verdict, err := workflowInputDone(context.Background(), beadstest.Work(store), w.summarize, nil, nil)
+	if err == nil || verdict.State != workflowInputPending {
+		t.Fatalf("workflowInputDone(%s) = %+v, %v; want pending with the listing error", w.summarize.ID, verdict, err)
 	}
-	if verdict.State != workflowInputPending {
-		t.Fatalf("workflowInputDone(publish) state = %v, want pending on a failed drain lookup", verdict.State)
-	}
-
-	retired := false
 	ops := hookClaimOps{
 		InputVerdict: func(ctx context.Context, _ string, _ []string, candidate beads.Bead, ids []string, prove workflowInputAbsenceProver) (workflowInputVerdict, error) {
 			return workflowInputDone(ctx, beadstest.Work(store), candidate, ids, prove)
 		},
-		RetireWorkflow: func(context.Context, string, []string, workflowInputVerdict) error {
-			retired = true
+		RetireWorkflow: func(_ context.Context, _ string, _ []string, verdict workflowInputVerdict) error {
+			t.Fatalf("retired %s although its drains could not be listed", verdict.RootID)
 			return nil
 		},
 	}
+	opts := hookClaimOptions{Assignee: "rig/worker-1", IdentityCandidates: []string{"rig/worker-1"}, RouteTargets: []string{"rig/worker"}}
 	var stderr bytes.Buffer
-	done, err := hookSkipIfInputDone(w.publish, hookClaimOptions{}, ops, "/work", &stderr)
+	kept, err := retireDoneWorkflowCandidates([]beads.Bead{w.summarize}, opts, ops, "/rig", &stderr)
 	if err != nil {
-		t.Fatalf("hookSkipIfInputDone(%s): %v", w.publish.ID, err)
+		t.Fatalf("retireDoneWorkflowCandidates: %v", err)
 	}
-	if done {
-		t.Fatalf("hookSkipIfInputDone(%s) dropped the candidate on a failed drain lookup (stderr=%q)", w.publish.ID, stderr.String())
-	}
-	if retired {
-		t.Fatalf("workflow %s retired on a failed drain lookup", w.root.ID)
-	}
-	if !strings.Contains(stderr.String(), "drain lookup unavailable") {
-		t.Errorf("stderr = %q, want the drain lookup failure reported", stderr.String())
+	if len(kept) != 1 || !strings.Contains(stderr.String(), "listing drains of "+w.root.ID) {
+		t.Fatalf("kept %d candidates, stderr=%q; want the candidate kept and the listing error logged", len(kept), stderr.String())
 	}
 }
 
-// TestWorkflowInputDoneCompleteWhenNoOwnDrainRecordedTheConvoy is the
-// unchanged retirement shape (#6475): input members all terminal and no
-// drain of this root ever fanned the convoy out. The workflow really has
-// nothing left to wait on, so the input is complete and the claim retires it
-// as skipped; the drain-record rule must not widen into this case.
-func TestWorkflowInputDoneCompleteWhenNoOwnDrainRecordedTheConvoy(t *testing.T) {
-	w := seedLaunchDrainedWorkflow(t)
+// The exemption is the workflow's own drain of the convoy the verdict judges,
+// nothing wider. Input that another workflow's drain worked to closed (the
+// same convoy slung twice), input the root was re-pointed at after its drain
+// finished, and input already terminal before the root's own drain took
+// anything still retire the workflow as skipped (#6101).
+func TestWorkflowInputDoneStillCompleteForInputItsOwnDrainDidNotTake(t *testing.T) {
+	complete := func(t *testing.T, store beads.Store, candidate beads.Bead, rootID string) {
+		t.Helper()
+		verdict, err := workflowInputDone(context.Background(), beadstest.Work(store), candidate, nil, nil)
+		if err != nil {
+			t.Fatalf("workflowInputDone(%s): %v", candidate.ID, err)
+		}
+		if verdict.RootID != rootID || verdict.State != workflowInputComplete {
+			t.Fatalf("workflowInputDone(%s) = %+v, want complete for root %s", candidate.ID, verdict, rootID)
+		}
+	}
+	closedConvoy := func(t *testing.T, store beads.Store) string {
+		t.Helper()
+		work, err := store.Create(beads.Bead{Title: "finished elsewhere", Type: "task"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Close(work.ID); err != nil {
+			t.Fatal(err)
+		}
+		conv, err := store.Create(beads.Bead{Title: "input convoy", Type: "convoy"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := convoy.TrackItemIn(convoy.MemberClasses{Convoy: beadstest.Work(store)}, conv.ID, work.ID); err != nil {
+			t.Fatal(err)
+		}
+		return conv.ID
+	}
 
-	rootID, done, err := workflowInputCompleteIn(w.store, w.publish, nil)
-	if err != nil {
-		t.Fatalf("workflowInputDone(%s): %v", w.publish.ID, err)
-	}
-	if !done || rootID != w.root.ID {
-		t.Fatalf("workflowInputDone(%s) = done=%v rootID=%q; terminal input no drain of this root recorded stays complete, want done=true rootID=%q", w.publish.ID, done, rootID, w.root.ID)
-	}
+	t.Run("another workflow's drain", func(t *testing.T) {
+		w := seedDrainedBuildWorkflow(t, beadmeta.DrainContextSeparate)
+		other := seedPurgedInputWorkflow(t, w.store, w.implConvoyID)
+		complete(t, w.store, other.open, other.root.ID)
+	})
+	t.Run("input re-pointed after the drain", func(t *testing.T) {
+		w := seedDrainedBuildWorkflow(t, beadmeta.DrainContextSeparate)
+		if err := w.store.SetMetadata(w.root.ID, beadmeta.InputConvoyIDMetadataKey, closedConvoy(t, w.store)); err != nil {
+			t.Fatal(err)
+		}
+		complete(t, w.store, w.summarize, w.root.ID)
+	})
+	t.Run("own drain not started", func(t *testing.T) {
+		store := beads.NewMemStore()
+		w := seedPurgedInputWorkflow(t, store, closedConvoy(t, store))
+		if _, err := store.Create(beads.Bead{Title: "Drain implementation convoy", Type: "task", Metadata: map[string]string{
+			beadmeta.KindMetadataKey:         beadmeta.KindDrain,
+			beadmeta.RootBeadIDMetadataKey:   w.root.ID,
+			beadmeta.DrainContextMetadataKey: beadmeta.DrainContextSeparate,
+			beadmeta.DrainFormulaMetadataKey: "drain-item",
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		complete(t, store, w.open, w.root.ID)
+	})
 }

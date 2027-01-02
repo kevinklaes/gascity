@@ -242,6 +242,33 @@ func TestClassRoutedHookKeepsABindingResidentWorkflowWithOpenInput(t *testing.T)
 	f.assertOpen(t, f.root.ID, f.step.ID)
 }
 
+// A binding-resident workflow whose own drain took its input convoy is kept
+// although every member is terminal. The drain control is a step of the root,
+// read from the binding beside it, not from the work store that holds the
+// convoy and its members.
+func TestClassRoutedHookKeepsABindingResidentWorkflowAfterItsOwnDrain(t *testing.T) {
+	f := newDoneWorkflowSplitFixture(t, true)
+	drain, err := f.binding.Create(beads.Bead{Title: "drain implementation", Type: "task", Metadata: map[string]string{
+		beadmeta.KindMetadataKey:                beadmeta.KindDrain,
+		beadmeta.RootBeadIDMetadataKey:          f.root.ID,
+		beadmeta.DrainStateMetadataKey:          beadmeta.DrainStateSucceeded,
+		beadmeta.DrainParentConvoyIDMetadataKey: f.convoyID,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.binding.CloseAll([]string{drain.ID}, map[string]string{beadmeta.OutcomeMetadataKey: beadmeta.OutcomePass}); err != nil {
+		t.Fatal(err)
+	}
+	ops := classRoutedHookClaimOps(f.baseOps(t), f.route)
+
+	kept, stderr := f.retire(t, ops, f.step)
+	if len(kept) != 1 {
+		t.Fatalf("candidate %s dropped (stderr=%q); the input convoy %s is the one its workflow's own drain took", f.step.ID, stderr, f.convoyID)
+	}
+	f.assertOpen(t, f.root.ID, f.step.ID)
+}
+
 // An input member assigned to a seat that ran a step of THIS workflow was never
 // handed off (sys-pxryan.44). The seats are read from the steps, which live in
 // the binding: read from the work store they would be empty and the member
@@ -453,34 +480,4 @@ func TestClassRoutedHookReclaimStaleFollowsTheBinding(t *testing.T) {
 			t.Fatalf("routed ReclaimStale of work-resident %s: %v", f.source.ID, err)
 		}
 	})
-}
-
-// A binding-resident workflow whose input convoy was repointed onto a convoy
-// its own drain step fanned out (#9325) is kept: the root and its open steps
-// stay open while the launch convoy (gc.var.convoy_id) is still open. The
-// drain step lives only in the binding, so the verdict must read the drain
-// record on the graph leg.
-func TestClassRoutedHookKeepsAWorkflowWhoseDrainConsumedItsInput(t *testing.T) {
-	f := newDoneWorkflowSplitFixture(t, true)
-	launch := trackedConvoy(t, f.work, "launch input convoy", false)
-	if err := f.binding.SetMetadata(f.root.ID, "gc.var.convoy_id", launch.ID); err != nil {
-		t.Fatal(err)
-	}
-	addClosedDrainStep(t, f.binding, f.root.ID, f.convoyID, "1")
-	ops := classRoutedHookClaimOps(f.baseOps(t), f.route)
-
-	kept, stderr := f.retire(t, ops, f.step)
-	if len(kept) != 1 {
-		t.Fatalf("kept %d candidates (stderr=%q), want the post-drain step %s kept: workflow %s drained its own input convoy %s", len(kept), stderr, f.step.ID, f.root.ID, f.convoyID)
-	}
-	f.assertOpen(t, f.root.ID, f.step.ID)
-	for _, id := range []string{f.root.ID, f.step.ID} {
-		got, err := f.binding.Get(id)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if outcome := got.Metadata[beadmeta.OutcomeMetadataKey]; outcome == beadmeta.OutcomeSkipped {
-			t.Errorf("%s in the binding carries gc.outcome=%s; its workflow was not done", id, outcome)
-		}
-	}
 }
