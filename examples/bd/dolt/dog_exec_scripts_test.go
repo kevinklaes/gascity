@@ -7067,6 +7067,69 @@ func TestDoctorScriptSuppressedTickSkipsSweepAndSend(t *testing.T) {
 	}
 }
 
+// writeSteppingDate writes a date whose clock steps back by one second between
+// the two readings a latency is made of. Every other call gets the real date.
+func writeSteppingDate(t *testing.T, binDir string) {
+	t.Helper()
+	realDate, err := exec.LookPath("date")
+	if err != nil {
+		t.Skip("date not available")
+	}
+	read := filepath.Join(t.TempDir(), "clock-read")
+	writeExecutable(t, filepath.Join(binDir, "date"), fmt.Sprintf(`#!/bin/sh
+if [ "$*" != "+%%s%%3N" ]; then
+  exec %[1]s "$@"
+fi
+if [ -e %[2]s ]; then
+  printf '1778803199000\n'
+else
+  : > %[2]s
+  printf '1778803200000\n'
+fi
+`, shellQuote(realDate), shellQuote(read)))
+}
+
+// TestDoctorScriptCountsANegativeLatencyAsZero steps the clock back during the
+// probe. Kills: a negative latency in the report, and one that hides an active
+// latency warning, so that the script takes the city for healthy and archives
+// the standing advisory.
+func TestDoctorScriptCountsANegativeLatencyAsZero(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		env  []string
+	}{
+		{"limit 0, advisory already sent", []string{"GC_DOCTOR_LATENCY_WARN_S=0"}},
+		{"default limit", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cityPath := t.TempDir()
+			dataDir := filepath.Join(cityPath, "dolt-data")
+			if err := os.MkdirAll(dataDir, 0o755); err != nil {
+				t.Fatalf("mkdir data dir: %v", err)
+			}
+			binDir := t.TempDir()
+			gcLogPath := writeDogFakeGC(t, binDir)
+			writeDogHealthyFakeDolt(t, binDir)
+			writeSteppingDate(t, binDir)
+			statePath := filepath.Join(t.TempDir(), "doctor-advisory-state")
+			if len(tc.env) > 0 {
+				if err := os.WriteFile(statePath, []byte("latency \n"), 0o600); err != nil {
+					t.Fatalf("seed advisory state: %v", err)
+				}
+			}
+
+			out := runDogScript(t, "mol-dog-doctor.sh", binDir, cityPath, dataDir,
+				append(tc.env, "GC_DOCTOR_ADVISORY_STATE_FILE="+statePath)...)
+			if !strings.Contains(out, "latency: 0ms") {
+				t.Errorf("doctor should report a latency of 0ms, output:\n%s", out)
+			}
+			if gcLog := readDogGCLog(t, gcLogPath); strings.Contains(gcLog, "mail send") || strings.Contains(gcLog, "mail archive") {
+				t.Errorf("doctor must neither send nor archive mail, log:\n%s", gcLog)
+			}
+		})
+	}
+}
+
 // TestDoctorScriptUnreachableEscalationUsesGenericEscalation asserts the
 // server-unreachable path goes through the generic escalation recipient.
 func TestDoctorScriptUnreachableEscalationUsesGenericEscalation(t *testing.T) {
