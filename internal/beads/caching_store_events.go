@@ -61,14 +61,38 @@ func (c *CachingStore) ApplyEventSnapshot(eventType string, payload json.RawMess
 // those ids and applies their events here. Everything else about the apply is
 // ApplyEventSnapshot's.
 func (c *CachingStore) ApplyResidentEventSnapshot(eventType string, payload json.RawMessage) {
-	c.applyEventFor(eventType, payload, true, true)
+	c.applyEventFor(eventType, payload, true, true, false)
+}
+
+// ApplyOutsideEvent applies an event about a row that another process wrote,
+// whose payload may leave out the row's edges. It is ApplyEvent, except that
+// an event which says nothing about edges costs no row its ready verdict:
+//
+//   - A bead.updated without a dependencies or needs key leaves the cached
+//     edges, the row's verdict and the cache's edge coverage alone. Edges that
+//     the payload carries are applied.
+//   - A bead.updated makes the verdicts of the rows that wait on this one
+//     unknown only when it closes or reopens the row. Open against in_progress
+//     doesn't change what a row blocks.
+//   - A bead.updated whose payload repeats the cached edges leaves the row's own
+//     dependency fields as the backing lists them.
+//
+// ApplyEvent drops those verdicts, and the next re-scan then restores and
+// announces rows that nobody changed (ga-yoix1). In exchange, an edge that
+// the other process added or removed without saying so stands as cached until
+// that re-scan.
+//
+// Unlike a snapshot, the event doesn't count as the announcement of a close:
+// a row that a bead.updated closes still gets its bead.closed.
+func (c *CachingStore) ApplyOutsideEvent(eventType string, payload json.RawMessage) {
+	c.applyEventFor(eventType, payload, false, false, true)
 }
 
 func (c *CachingStore) applyEvent(eventType string, payload json.RawMessage, depsAuthoritative bool) {
-	c.applyEventFor(eventType, payload, depsAuthoritative, false)
+	c.applyEventFor(eventType, payload, depsAuthoritative, false, false)
 }
 
-func (c *CachingStore) applyEventFor(eventType string, payload json.RawMessage, depsAuthoritative, residentProven bool) {
+func (c *CachingStore) applyEventFor(eventType string, payload json.RawMessage, depsAuthoritative, residentProven, outside bool) {
 	if len(payload) == 0 {
 		return
 	}
@@ -375,7 +399,7 @@ func (c *CachingStore) applyEventFor(eventType string, payload json.RawMessage, 
 				seqMode:    seqKeep,
 				clearDirty: !heldAtLock,
 			})
-			c.updateEventDepsLocked(eventType, b, fields, refreshedFromBacking, depsAuthoritative)
+			c.updateEventDepsLocked(eventType, b, fields, refreshedFromBacking, depsAuthoritative, outside)
 		}
 		c.updateStatsLocked()
 		mutated = true
@@ -387,9 +411,19 @@ func (c *CachingStore) applyEventFor(eventType string, payload json.RawMessage, 
 		// Read before absorb: dependents' readiness turns on this row's status,
 		// so only a real transition may invalidate their projection.
 		statusChanged := !cached || existing.Status != b.Status
-		if !cached || beadChanged(existing, b, false) {
+		row := b
+		if outside && cached {
+			statusChanged = (existing.Status == "closed") != (b.Status == "closed")
+			if cacheEventHasDependencyField(fields) && !depsChanged(c.deps[b.ID], depsFromBeadFields(b)) {
+				// The payload repeats the edges the cache holds. The row keeps
+				// the form its backing lists it in: a listing may leave edges
+				// out, and the next scan would announce the difference.
+				row.Dependencies, row.Needs = existing.Dependencies, existing.Needs
+			}
+		}
+		if !cached || beadChanged(existing, row, false) {
 			c.noteMutationLocked(b.ID)
-			c.absorbFreshLocked(b.ID, b, c.clockNow(), absorbOpts{
+			c.absorbFreshLocked(b.ID, row, c.clockNow(), absorbOpts{
 				depsMode:   depsKeepCached,
 				seqMode:    seqKeep,
 				clearDirty: !heldAtLock,
@@ -399,7 +433,7 @@ func (c *CachingStore) applyEventFor(eventType string, payload json.RawMessage, 
 			})
 			mutated = true
 		}
-		if depsMutated := c.updateEventDepsLocked(eventType, b, fields, refreshedFromBacking, depsAuthoritative); depsMutated && !mutated {
+		if depsMutated := c.updateEventDepsLocked(eventType, b, fields, refreshedFromBacking, depsAuthoritative, outside); depsMutated && !mutated {
 			c.noteMutationLocked(b.ID)
 			mutated = true
 		}
@@ -423,7 +457,7 @@ func (c *CachingStore) applyEventFor(eventType string, payload json.RawMessage, 
 			closeAnnounced: true,
 		})
 		c.noteCloseAnnouncedLocked(b.ID)
-		c.updateEventDepsLocked(eventType, b, fields, refreshedFromBacking, depsAuthoritative)
+		c.updateEventDepsLocked(eventType, b, fields, refreshedFromBacking, depsAuthoritative, outside)
 		mutated = true
 		if c.clearDependentReadyProjectionsLocked(b.ID) {
 			mutated = true
@@ -445,9 +479,13 @@ func (c *CachingStore) applyEventFor(eventType string, payload json.RawMessage, 
 	}
 }
 
-func (c *CachingStore) updateEventDepsLocked(eventType string, b Bead, fields map[string]json.RawMessage, refreshedFromBacking, depsAuthoritative bool) bool {
+func (c *CachingStore) updateEventDepsLocked(eventType string, b Bead, fields map[string]json.RawMessage, refreshedFromBacking, depsAuthoritative, outside bool) bool {
 	if hasCacheEventField(fields, "dependencies") || hasCacheEventField(fields, "needs") {
 		return c.setEventDepsLocked(b.ID, depsFromBeadFields(b))
+	}
+	if outside && eventType == "bead.updated" && !refreshedFromBacking {
+		// Nothing about edges (ApplyOutsideEvent): what is cached stands.
+		return false
 	}
 	if eventType == "bead.created" && cacheEventLooksComplete(fields) {
 		return c.setEventDepsLocked(b.ID, depsFromBeadFields(b))

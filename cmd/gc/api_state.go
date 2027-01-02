@@ -1206,7 +1206,10 @@ func (cs *controllerState) applyBeadEventToStores(evt events.Event) {
 	// re-emits forever (ga-yoix1).
 	snapshot := isCacheActor(evt.Actor)
 	for _, store := range stores {
-		if cached, ok := store.(*beads.CachingStore); ok {
+		// The city's and the rigs' stores are published with the policy layer
+		// over their cache.
+		inner, _, _ := unwrapBeadPolicyStore(store)
+		if cached, ok := inner.(*beads.CachingStore); ok {
 			// A relic's id is outside every namespace the binding cache
 			// filters events on; its residence was just proved, so the event
 			// is applied past that filter.
@@ -1222,7 +1225,9 @@ func (cs *controllerState) applyBeadEventToStores(evt events.Event) {
 			if snapshot || cs.storageRoutes.isBindingCache(cached) {
 				cached.ApplyEventSnapshot(evt.Type, evt.Payload)
 			} else {
-				cached.ApplyEvent(evt.Type, evt.Payload)
+				// Another process wrote the row, and the payload may leave
+				// out its edges.
+				cached.ApplyOutsideEvent(evt.Type, evt.Payload)
 			}
 		}
 	}

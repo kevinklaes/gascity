@@ -75,6 +75,7 @@ var localWriteCensusExempt = map[string]string{
 	// the cache's own fences, and write nothing to the backing store.
 	"CachingStore.ApplyEvent":                 "cache maintenance",
 	"CachingStore.ApplyEventSnapshot":         "cache maintenance",
+	"CachingStore.ApplyOutsideEvent":          "cache maintenance",
 	"CachingStore.ApplyResidentEventSnapshot": "cache maintenance",
 	"CachingStore.Prime":                      "cache maintenance",
 	"CachingStore.PrimeActive":                "cache maintenance",
